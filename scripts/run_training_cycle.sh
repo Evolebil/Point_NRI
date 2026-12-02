@@ -59,5 +59,13 @@ for ((round=1; ; round++)); do
         mv "$dir/prices.tmp" "$dir/prices.tsv"
         stage 'завершён'
     fi
+    if [[ -f "$run/plateau.enabled" ]]; then
+        assessment=$(python3 scripts/check_cycle_plateau.py "$run" "$round")
+        if [[ "$assessment" == 3/3* ]]; then
+            stage "остановка по плато: $assessment"
+            exit 0
+        fi
+        stage "проверка плато: $assessment"
+    fi
     export DND_TRAIN_PRICES="$dir/prices.tsv"
 done
