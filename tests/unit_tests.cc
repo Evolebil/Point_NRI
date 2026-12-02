@@ -10,6 +10,7 @@
 // Код возврата 0 — все проверки пройдены, 1 — есть провалы.
 // ============================================================================
 #include "engine.h"
+#include "prim_train.h"
 #include "char_spec.h"
 #include "kmp_events.h"
 #include <cstdarg>
@@ -63,6 +64,36 @@ static const char* KNIGHT =
 // ============================================================================
 int main() {
     const Coef C = baseCoef();
+
+    SUITE("Подбор площади способности под бюджет");
+    for (int shape : {SH_CONE, SH_LINE, SH_SPHERE, SH_CUBE}) {
+        const bool directional = shape == SH_CONE || shape == SH_LINE;
+        Spec original;
+        original.shape = shape;
+        original.radius = 80;
+        original.range = directional ? 80 : 45;
+        original.terr = true;
+        original.dmgN = 4;
+        original.price = specPrice(original,C);
+        Spec target = original;
+        target.radius = 20;
+        if (directional) target.range = 20;
+        const long long available = specPrice(target,C);
+        Spec fitted = original;
+        fitAreaToBudget(fitted,C,available);
+        CHECK("fits", fitted.radius < original.radius && fitted.radius >= 20 && fitted.price == specPrice(fitted,C) && fitted.price <= available);
+        CHECK("preserves effect", fitted.shape == shape && fitted.terr && fitted.dmgN == 4 && fitted.range == (directional ? fitted.radius : 45));
+        fitted.radius += directional ? 10 : 5;
+        if (directional) fitted.range = fitted.radius;
+        CHECK("largest affordable", specPrice(fitted,C) > available);
+        fitted = original;
+        fitAreaToBudget(fitted,C,original.price);
+        CHECK("already affordable", fitted.radius == original.radius && fitted.price == original.price);
+        target.radius = 10;
+        if (directional) target.range = 10;
+        fitAreaToBudget(fitted,C,specPrice(target,C)-1);
+        CHECK("minimum unaffordable", fitted.radius == original.radius && fitted.price == original.price);
+    }
 
     // ---------------------------------------------------------------- Rng (core.h)
     SUITE("Rng — генератор случайных чисел");
@@ -486,6 +517,47 @@ int main() {
     }
 
     // ---------------------------------------------------------------- генератор боссов
+    SUITE("Возврат очков за достижимый недостаток");
+    {
+        Boss b;
+        for (int effect : {E_ADVVSME, E_DISATK, E_ACMINUS}) {
+            Rule r{W_SHIELD, 0, effect, 20};
+            b.shield = false;
+            CHECK_EQ("без щита", rulePrice(r, b, C), 0);
+            b.shield = true;
+            CHECK("со щитом", rulePrice(r, b, C) < 0);
+        }
+        b.shield = false;
+        Spec s;
+        s.onHit = true;
+        s.dmgN = 8;
+        s.dtype = DT_FIRE;
+        s.selfN = 2;
+        Spec plain = s;
+        plain.selfN = 0;
+        Trig t{T_DMGTYPE, X_SELFCOND, 20, 6, 0, C_PARAL, UNL, DT_FIRE};
+        for (bool suppressible : {false, true}) {
+            b.immMask = 1u << DT_FIRE;
+            b.suppMask = 1u << DT_COLD;
+            b.suppTgt = suppressible ? 4 : 0;
+            PcGuard guard(b);
+            CHECK_EQ("событие от полученного урона", trigPrice(t, b, C) < 0, suppressible);
+            CHECK_EQ("скидка за урон себе", specPrice(s, C) < specPrice(plain, C), suppressible);
+        }
+    }
+    SUITE("Плато сборщика");
+    {
+        bld::Plateau a, b;
+        a.observe(.5); b.observe(.5);
+        for (int i = 0; i < 6; ++i) {
+            a.observe(.504);
+            b.observe(i == 5 ? .505 : .50);
+        }
+        CHECK_EQ("шесть контролей ниже порога", a.stale, 6);
+        CHECK_EQ("вторая сеть выросла ровно на порог", b.stale, 0);
+        a.observe(.505);
+        CHECK_EQ("накопленный прирост от отметки", a.stale, 0);
+    }
     SUITE("gen_boss.h — makeBoss");
     {
         rng.seed(2026);
@@ -666,6 +738,192 @@ int main() {
         CHECK("ward prevents fear", !applyCond(target,C_FRIGHT,2,-1,0,false));
         endOfTurn(target);
         CHECK("ward expires", applyCond(target,C_FRIGHT,2,-1,0,false));
+    }
+    SUITE("Наблюдение ведущего против двух врагов");
+    {
+        World w{};
+        w.aw = w.ah = 8;
+        w.nLead = 3;
+        w.nTeams = 2;
+        w.f.resize(3);
+        for (int i = 0; i < 3; ++i) {
+            w.f[i].x = i + 2;
+            w.f[i].y = 3;
+            w.f[i].team = i == 2 ? 0 : 1;
+            w.f[i].hp = w.f[i].maxHp = 20;
+        }
+        TurnState ts;
+        ts.speed = ts.speed0 = 30;
+        pn::Obs obs;
+        pn::buildObs(w,2,ts,obs);
+        CHECK("two separate enemy slots", obs.enemy[0] == 1 && obs.enemy[1] == 0);
+        w.f[1].hp = 0;
+        w.f[2].cond[C_RESTR] = 1;
+        pn::buildObs(w,2,ts,obs);
+        CHECK("switch to surviving enemy", obs.enemy[0] == 0 && obs.enemy[1] == -1);
+        CHECK("restrained with movement left", !obs.typeMask[PR_MOVE]);
+    }
+    SUITE("Свободный настил над занятым узлом");
+    {
+        World w{};
+        w.aw = w.ah = 8;
+        w.nLead = w.nTeams = 2;
+        w.f.resize(2);
+        w.f[0].x = 2;
+        w.f[1].x = 3;
+        w.f[0].y = w.f[1].y = 3;
+        w.f[1].team = 1;
+        w.f[1].reactionUsed = true;
+        w.deck[3][3] = 2;
+        TurnState ts;
+        ts.speed = ts.speed0 = 30;
+        CHECK("land above known foe", applyPrim(w,0,ts,{PR_MOVE,-1,-1,3,3},true) &&
+              w.f[0].up && w.f[0].x == 3 && ts.speed < 30);
+    }
+    SUITE("Выбор напарника сетью 2×2");
+    {
+        World w{};
+        w.nLead = 4;
+        w.nTeams = 2;
+        w.aw = w.ah = 12;
+        w.f.resize(4);
+        for (int i = 0; i < 4; ++i) {
+            w.f[i].team = i % 2;
+            w.f[i].x = 2 + i;
+            w.f[i].y = 3;
+            w.f[i].hp = w.f[i].maxHp = 20;
+        }
+        Fighter& caster = w.f[2];
+        Fighter& ally = w.f[0];
+        ally.hp = 5;
+        Spec spell;
+        spell.self = spell.ally = true;
+        spell.range = 10;
+        spell.healB = 6;
+        spell.acB = 2;
+        spell.acRounds = 2;
+        caster.b.abil.push_back(spell);
+        caster.uses = {2};
+        TurnState ts;
+        pn::Obs obs;
+        auto observe = [&] { pn::buildObs(w,2,ts,obs); };
+        observe();
+        CHECK("partner features", obs.partner == 0 && obs.x[pn::D_IN26] == .25f &&
+              obs.x[pn::D_IN26+1] == .1f && obs.x[pn::D_IN26+2] == 1);
+        w.wall[3][3] = true;
+        observe();
+        CHECK("wall excludes partner", !obs.partnerTgt[0] && obs.abilMask[0]);
+        w.wall[3][3] = false;
+        caster.b.abil[0].range = 5;
+        observe();
+        CHECK("range excludes partner", !obs.partnerTgt[0]);
+        caster.b.abil[0].range = 10;
+        caster.uses[0] = 0;
+        observe();
+        CHECK("spent ability excludes partner", !obs.partnerTgt[0] && !obs.abilMask[0]);
+        caster.uses[0] = 2;
+        ally.banished = 1;
+        observe();
+        CHECK("absent partner clears features", obs.partner == -1 && obs.x[pn::D_IN26] == 0 && !obs.partnerTgt[0]);
+        ally.banished = 0;
+        observe();
+        w.requests.resize(4);
+        w.previousSight[0].assign(4,true);
+        TurnState sending;
+        caster.b.abil[0].ally = false;
+        pn::Obs senderObs;
+        pn::buildObs(w,0,sending,senderObs);
+        CHECK("sender cannot select self-only heal", !senderObs.inMask[pn::IN_HEAL]);
+        sendRuleRequest(w,0,sending);
+        CHECK("self-only heal cannot be requested", incomingRequest(w,2).kind == RequestKind::None);
+        caster.b.abil[0].ally = true;
+        sending.speed = sending.speed0 = 30;
+        pn::buildObs(w,0,sending,senderObs);
+        const Prim healRequest{PR_REQUEST,(int)RequestKind::Heal};
+        pn::Decision teacher;
+        CHECK("sender demo uses interaction head", pn::labelOf(w,0,senderObs,&healRequest,teacher,{}) &&
+              teacher.st == pn::ST_INTERACT && teacher.in == pn::IN_HEAL);
+        CHECK("request keeps combat budget", applyPrim(w,0,sending,healRequest,true) &&
+              !sending.actionUsed && !sending.bonusUsed && !sending.spent && sending.speed == 30);
+        w.requests[2] = {};
+        pn::buildObs(w,0,sending,senderObs);
+        CHECK("one send even after request removed", !senderObs.typeMask[PR_REQUEST] &&
+              !applyPrim(w,0,sending,healRequest,true));
+        w.requests[2] = {RequestKind::Heal,0,0};
+        sendRuleRequest(w,0,sending);
+        observe();
+        CHECK("one heal request points to the sender", obs.x[pn::D_IN27] == 1 &&
+              incomingRequest(w,2).sender == 0 && w.requestStats.sent[(int)RequestKind::Heal] == 1);
+        caster.hp = 0;
+        observe();
+        CHECK("fallen recipient loses the request", obs.x[pn::D_IN27] == 0);
+        caster.hp = caster.maxHp;
+        w.requests[2] = {RequestKind::Sight,0,3};
+        w.f[3].x = 8;
+        updateKnown(w,0);
+        observe();
+        CHECK("visible request marks exactly one enemy", obs.x[pn::D_IN27+2] == 1 &&
+              std::count(obs.x.begin()+pn::D_IN27+4,obs.x.end(),1.f) == 1);
+        for (int y = 0; y < w.ah; ++y) w.wall[y][6] = true;
+        observe();
+        CHECK("wall hides sight request and target", std::count(obs.x.begin()+pn::D_IN27,obs.x.end(),1.f) == 0);
+        expireTeamRequests(w);
+        for (int y = 0; y < w.ah; ++y) w.wall[y][6] = false;
+        CHECK("lost request stays cleared when target returns", incomingRequest(w,2).kind == RequestKind::None);
+        sending = {};
+        sendRuleRequest(w,0,sending);
+        expireTeamRequests(w,1);
+        CHECK("request survives another fighter's turn", incomingRequest(w,2).kind == RequestKind::Heal);
+        expireTeamRequests(w,2);
+        CHECK("unanswered request expires after recipient turn", w.requests[2].kind == RequestKind::None);
+        sending = {};
+        sendRuleRequest(w,0,sending);
+        caster.inTurn = true;
+        observe();
+        pn::PNet net;
+        net.init(7);
+        std::fill(net.ptr.begin(),net.ptr.end(),0.f);
+        net.ptr[net.oU[pn::PT_ENEMY]+2] = -1;   // контрольная политика выбирает цель с меньшей долей ХП
+        net.ptr[net.ov[pn::PT_ENEMY]] = 1;
+        std::vector<float> h(net.H), logits(pn::NFIX);
+        logits[pn::OF_TYPE + pn::ST_APPLY] = 10;
+        logits[pn::OF_CAT + specCategory(spell)] = 10;
+        logits[pn::OF_AB + pn::AB_SPEC] = 10;
+        pn::Decision d, label;
+        Prim cast = pn::decide(net,w,2,ts,obs,h.data(),logits.data(),true,rng,d);
+        CHECK("network chooses ally", cast.kind == PR_SPELL && cast.b == 0 && d.c == 1);
+        CHECK("BC agrees with policy", pn::labelOf(w,2,obs,&cast,label,{}) && label.c == d.c && label.feats == d.feats);
+        CHECK("heal and buff applied to partner", applyPrim(w,2,ts,cast,true) && ally.hp == 11 &&
+              ally.acBuffRounds == 2 && caster.acBuffRounds == 0 && caster.uses[0] == 1);
+        CHECK("applied heal consumes request", w.requests[2].kind == RequestKind::None &&
+              w.requestStats.answered[(int)RequestKind::Heal] == 1);
+    }
+    SUITE("Награда ведущих в командном бою");
+    {
+        World w;
+        w.nLead = 4;
+        w.f.resize(5);
+        for (int i = 0; i < 5; ++i) {
+            w.f[i].team = i % 2;
+            w.f[i].maxHp = 100;
+            w.f[i].hp = 100;
+        }
+        w.f[0].hp = 0;
+        w.f[2].hp = 30;
+        w.f[2].maxHp = 50;
+        w.f[3].fled = true;
+        CHECK("weighted lead HP excludes summons", std::abs(pn::leadHpShare(w,0) - 0.2) < 1e-8);
+        CHECK("fled lead contributes no HP", pn::leadHpShare(w,1) == 0.5);
+        pt::Hyper hp;
+        hp.tradeD = hp.tradeT = 0;
+        for (int i = 0; i < 4; ++i) {
+            pt::Traj tr;
+            pn::Side seat;
+            seat.traj.emplace_back();
+            pt::finishTrajectory(tr, seat, w.f[i].team, 0, hp);
+            CHECK("shared terminal reward", tr.d.size() == 1 && tr.outcome == (i % 2 == 0) &&
+                  tr.d.back().reward == (i % 2 == 0 ? 1 : -1));
+        }
     }
     // ---------------------------------------------------------------- итог
     std::printf("\n==========================================\nИтого: PASS %d, FAIL %d\n", g_pass, g_fail);

@@ -152,7 +152,11 @@ struct Sample {
     int failures = 0, guard = 0;
     long long budget = 0;
     Boss mine;
+    int fitGroup = 0;
 };
+static bool boughtFittedArea(const Boss& b) {
+    return b.fittedArea || std::any_of(b.tmpl.begin(),b.tmpl.end(),boughtFittedArea);
+}
 static int checkBoss(const Boss& b, long long B) {   // системные сбои: невозможный босс
     int bad = 0;
     if (b.cost - STAT_BASE > B) bad++;   // B — видимый бюджет
@@ -179,6 +183,7 @@ static void play(const Coef& C, long long B, const BNet* mine, const Opp& opp, u
         g_bb = nullptr;
     } else
         other = makeBoss(B, C, true, false);
+    if (!record) out.fitGroup = int(boughtFittedArea(out.mine)) + 2 * int(boughtFittedArea(other));
     out.failures = checkBoss(out.mine, B) + checkBoss(other, B);
     const long long c0 = g_capped;
     const int r1 = fight(out.mine, other), r2 = fight(other, out.mine);
@@ -297,7 +302,24 @@ static EvalRes evalNet(const Coef& C, const BNet& net, int N, uint64_t seed) {
     return r;
 }
 
+// Каждая сеть должна набрать ещё 0,5 п.п. от своей последней отметки.
+struct Plateau {
+    double mark = -1;
+    int stale = 0;
+    void observe(double score) {
+        if (score + 1e-12 >= mark + 0.005) {
+            mark = score;
+            stale = 0;
+        } else {
+            ++stale;
+        }
+    }
+};
+
 static int trainMain(int argc, char** argv) {
+    const char* setting = std::getenv("DND_PATIENCE");
+    const int patience = setting ? std::max(1, std::atoi(setting)) : 0;
+    Plateau plateau[2];
     const int iters = argc > 2 ? std::atoi(argv[2]) : 100, M = argc > 3 ? std::atoi(argv[3]) : 768;
     const uint64_t seed = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 1;
     const std::string prefix = argc > 5 ? argv[5] : "runs/net/builder";
@@ -352,6 +374,15 @@ static int trainMain(int argc, char** argv) {
             std::printf("  контроль (3000 сборок): A: против случайного %.1f%%, способностей %.1f | B: против случайного %.1f%% | системных сбоев %.0f\n",
                         100 * a.vsRandom, a.steps, 100 * b.vsRandom, a.failures + b.failures);
             std::fflush(stdout);
+            if (patience && it % 50 == 0) {
+                plateau[0].observe(a.vsRandom);
+                plateau[1].observe(b.vsRandom);
+                if (std::min(plateau[0].stale, plateau[1].stale) >= patience) {
+                    std::printf("плато обоих сборщиков на итерации %d, проверок без роста: A %d, B %d\n",
+                                it, plateau[0].stale, plateau[1].stale);
+                    break;
+                }
+            }
         }
     }
     saveNet(prefix + "_A.bin", L[0].net);
@@ -422,6 +453,8 @@ static int reportMain(int argc, char** argv) {
     Coef C = trainingPrices();
     std::vector<double> fm(AT_N, 0), fr(AT_N, 0);
     double total = 0;
+    int fitN[2][4] = {};
+    double fitScore[2][4] = {};
     std::printf("| Бюджет | A против B | A против случайного | B против случайного | способностей (сети / случайный) | средний ИНТ (сети / случайный) | доля ИНТ>=12 (сети / случайный) | сбоев |\n|---|---|---|---|---|---|---|---|\n");
     for (int k = 0; k < 6; k++) {
         const long long B = BUDGETS[k];
@@ -439,6 +472,11 @@ static int reportMain(int argc, char** argv) {
         });
         double wab = 0, war = 0, wbr = 0, nab = 0, nr = 0, ia = 0, ir = 0, hi = 0, hir = 0, fails = 0;
         for (int t = 0; t < N; t++) {
+            for (int side = 0; side < 2; ++side) {
+                const Sample& match = side ? br[t] : ar[t];
+                ++fitN[side][match.fitGroup];
+                fitScore[side][match.fitGroup] += match.score;
+            }
             wab += ab[t].score; war += ar[t].score; wbr += br[t].score; fails += ab[t].failures + ar[t].failures + br[t].failures;
             for (const Boss* b : {&ar[t].mine, &br[t].mine}) {
                 nab += b->abil.size(); ia += b->stats[INT]; hi += b->stats[INT] >= 12; total += 1;
@@ -450,6 +488,11 @@ static int reportMain(int argc, char** argv) {
         std::printf("| %lld | %.1f%% | %.1f%% | %.1f%% | %.1f / %.1f | %.1f / %.1f | %.0f%% / %.0f%% | %.0f |\n", B, 100 * wab / N, 100 * war / N, 100 * wbr / N, nab / (2.0 * N), nr / N, ia / (2.0 * N), ir / N,
                     100 * hi / (2.0 * N), 100 * hir / N, fails);
     }
+    std::printf("\nПодбор области по бюджету (пары против случайного генератора, со сменой сторон):\n");
+    const char* labels[] = {"ни у кого","только у сети","только у генератора","у обоих"};
+    for (int side = 0; side < 2; ++side)
+        for (int g = 0; g < 4; ++g)
+            std::printf("%c, %s: очков %.1f за %d пар\n",'A' + side,labels[g],fitScore[side][g],fitN[side][g]);
     std::vector<int> ord;
     for (int a2 = 0; a2 < AT_N; a2++) if (fm[a2] / std::max(1.0, total) > 0.03 || fr[a2] / std::max(1.0, total) > 0.03) ord.push_back(a2);
     std::sort(ord.begin(), ord.end(), [&](int x, int y) { return (fm[x] + 1) / (fr[x] + 1) > (fm[y] + 1) / (fr[y] + 1); });

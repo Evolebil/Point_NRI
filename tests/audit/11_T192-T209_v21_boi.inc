@@ -42,7 +42,108 @@
         advState(w, w.f[0], w.f[1], 5, a2, d2);
         const bool adv = a1 && !a2;
         Coef C2 = CC();
-        const bool price = trigPrice(Trig{T_DOWN, X_STAY1, 1, 6, 0, 0, 1}, me, C2) > 0 && !trigAllowed(T_KILL, X_DMG) && !trigAllowed(T_TURN, X_STAY1) && trigAllowed(T_INIT, X_INITB);
+
+        // A3: проверка иммунитета и компенсации недостатков.
+        // Не запрещаем сочетание, а обнуляем возврат.
+        int a3Checks = 0, a3Failures = 0;
+        auto a3Check = [&](bool ok) {
+            a3Checks++;
+            a3Failures += !ok;
+        };
+
+        const auto a3OldBudget = g_B;
+        const int a3OldType = g_trigType;
+        static World a3World;
+
+        auto a3Build = [&](long long B, int kind, int rounds,
+                           int event, bool immune, bool trigger,
+                           Boss& out) {
+            std::string j =
+                "{\"v\":21,\"budget\":" + std::to_string(B)
+                + ",\"stats\":[10,10,10,10,10,10]"
+                + ",\"passives\":{\"speed\":30";
+
+            if (immune)
+                j += ",\"immCond\":[" + std::to_string(kind) + "]";
+
+            if (trigger)
+                j += ",\"trigs\":[{\"on\":" + std::to_string(event)
+                    + ",\"what\":" + std::to_string(X_SELFCOND)
+                    + ",\"cond\":" + std::to_string(kind)
+                    + ",\"n\":" + std::to_string(rounds)
+                    + ",\"arg\":" + std::to_string(DT_FIRE)
+                    + ",\"uses\":0}]";
+
+            j += "}}";
+
+            long long budget = 0;
+            std::string err;
+            return chr::buildCharacter(
+                parseJson(j), C2, out, budget, err);
+        };
+
+        for (long long B : {200,1600,6400}) {
+            for (int kind : {C_STUN,C_PARAL,C_BLIND,C_POISON}) {
+                for (int rounds : {1,5,20}) {
+                    for (int event : {T_TURN,T_DMGTYPE}) {
+                        Boss baseline, immune, normal;
+
+                        bool a = a3Build(B,kind,rounds,event,
+                                          true,false,baseline);
+                        bool b = a3Build(B,kind,rounds,event,
+                                          true,true,immune);
+                        bool c = a3Build(B,kind,rounds,event,
+                                          false,true,normal);
+
+                        a3Check(a && b && c);
+                        if (!a || !b || !c) continue;
+
+                        a3Check(immune.trigs.size() == 1);
+                        a3Check(normal.trigs.size() == 1);
+
+                        if (immune.trigs.empty() ||
+                            normal.trigs.empty()) continue;
+
+                        g_B = B + STAT_BASE;
+
+                        a3Check(trigPrice(
+                            immune.trigs[0],immune,C2) == 0);
+
+                        a3Check(trigPrice(
+                            normal.trigs[0],normal,C2) < 0);
+
+                        a3Check(immune.hp == baseline.hp);
+                        a3Check(immune.cost == baseline.cost);
+
+                        Fighter f;
+                        f.b = immune;
+                        f.hp = f.maxHp = immune.hp;
+                        f.trigLeft.assign(1,UNL);
+
+                        Fighter n;
+                        n.b = normal;
+                        n.hp = n.maxHp = normal.hp;
+                        n.trigLeft.assign(1,UNL);
+
+                        g_trigType = DT_FIRE;
+
+                        fireTrig(a3World,f,event,nullptr);
+                        fireTrig(a3World,n,event,nullptr);
+
+                        a3Check(f.cond[kind] == 0);
+                        a3Check(n.cond[kind] == rounds);
+                    }
+                }
+            }
+        }
+
+        g_B = a3OldBudget;
+        g_trigType = a3OldType;
+
+        printf("A3: проверок иммунитета %d, ошибок %d\n",
+               a3Checks,a3Failures);
+
+        const bool price = a3Failures == 0 && trigPrice(Trig{T_DOWN, X_STAY1, 1, 6, 0, 0, 1}, me, C2) > 0 && !trigAllowed(T_KILL, X_DMG) && !trigAllowed(T_TURN, X_STAY1) && trigAllowed(T_INIT, X_INITB);
         T("T192", "§v21 «событие → эффект»: 0 хитов → 1 (раз за бой), убийство → атака бонусом, Уклонение → лечение, начало хода → временные хиты, преимущество на одну атаку",
           stay && once && bonus && dodge && turn && adv && price,
           fmt("остаться с 1 %d (второй раз нет %d), атака бонусом %d, лечение после Уклонения %d, временные хиты в начале хода %d, преимущество на одну атаку %d, цены и сочетания %d",
@@ -869,8 +970,156 @@
             Boss b = makeBoss(1600, C2, true, true);
             for (auto& sp : b.abil) mixed += !sp.sumMore.empty();
         }
+
+        // Регрессия A2: единая абсолютная цена шаблонов
+        // генератора, Сборщика и ручного конструктора.
+        int priceChecks = 0, priceFailures = 0;
+
+        auto checkPrice = [&](bool ok) {
+            priceChecks++;
+            priceFailures += !ok;
+        };
+
+        auto absolutePrice = [&](const Boss& body, long long B) {
+            long long total = STAT_BASE;
+            for (const auto& it : bossItems(body, C2, B))
+                total += it.cost;
+            return total;
+        };
+
+        if (parse) {
+            const long long wprice = absolutePrice(b2.tmpl[0],150);
+            const long long sprice = absolutePrice(b2.tmpl[1],120);
+            const long long fprice = absolutePrice(b3.tmpl[0],400);
+
+            checkPrice(b2.abil[0].sumCost == wprice);
+            checkPrice(b2.abil[0].sumMore[0][2] == sprice);
+            checkPrice(b3.abil[0].sumCost == fprice);
+            checkPrice(b2.tmpl[0].cost == wprice);
+            checkPrice(b2.tmpl[1].cost == sprice);
+            checkPrice(b3.tmpl[0].cost == fprice);
+        } else {
+            checkPrice(false);
+        }
+
+        Boss empty;
+        std::string emptyErr;
+        const bool emptyOK = mk1("", empty, emptyErr);
+        checkPrice(emptyOK);
+
+        auto minionJSON = [](int stat) {
+            std::string stats;
+            for (int i = 0; i < 6; i++) {
+                if (i) stats += ",";
+                stats += std::to_string(stat);
+            }
+            return std::string(
+                R"({"v":21,"budget":200,"hp":1,"passives":{"speed":0},"stats":[)"
+            ) + stats + "]}";
+        };
+
+        for (int stat : {1,8,10}) {
+            const std::string body = minionJSON(stat);
+            const long long expected = 6 * tri(stat) + 2;
+
+            for (int n : {1,5,20}) {
+                for (int uses : {1,3,0}) {
+                    const std::string ability =
+                        std::string(R"({"self":true,"uses":)")
+                        + std::to_string(uses)
+                        + R"(,"summon":{"groups":[{"n":)"
+                        + std::to_string(n)
+                        + R"(,"minion":)" + body + "}]}}";
+
+                    Boss b;
+                    std::string err;
+                    const bool ok = mk1(ability,b,err);
+
+                    checkPrice(ok);
+                    if (!ok || b.abil.empty() || b.tmpl.empty()) {
+                        checkPrice(false);
+                        continue;
+                    }
+
+                    const Spec& sp = b.abil[0];
+
+                    checkPrice(sp.sumCost == expected);
+                    checkPrice(b.tmpl[0].cost == expected);
+                    checkPrice(sp.sumN == n);
+                    checkPrice(sp.uses == (uses == 0 ? UNL : uses));
+                    checkPrice(sp.price > 0);
+                    checkPrice(emptyOK && b.hp <= empty.hp);
+                }
+            }
+
+            Boss formBoss;
+            std::string formErr;
+
+            const bool formOK = mk1(
+                std::string(R"({"self":true,"uses":1,"form":{"body":)")
+                + body + "}}", formBoss, formErr);
+
+            checkPrice(formOK && !formBoss.abil.empty()
+                       && !formBoss.tmpl.empty());
+
+            if (formOK && !formBoss.abil.empty()
+                       && !formBoss.tmpl.empty()) {
+                checkPrice(formBoss.abil[0].sumCost == expected);
+                checkPrice(formBoss.tmpl[0].cost == expected);
+                checkPrice(formBoss.abil[0].price > 0);
+                checkPrice(emptyOK && formBoss.hp <= empty.hp);
+            }
+        }
+
+        // Максимальное число разных групп.
+        std::string groups;
+        const int groupStats[] = {1,8,10,5};
+
+        for (int i = 0; i < 4; i++) {
+            if (i) groups += ",";
+            groups += std::string(R"({"n":)")
+                + std::to_string(i+1)
+                + R"(,"minion":)" + minionJSON(groupStats[i]) + "}";
+        }
+
+        Boss groupBoss;
+        std::string groupErr;
+        const bool groupOK = mk1(
+            std::string(R"({"self":true,"uses":1,"summon":{"groups":[)")
+            + groups + "]}}", groupBoss, groupErr);
+
+        checkPrice(groupOK && groupBoss.tmpl.size() == 4
+                   && !groupBoss.abil.empty());
+
+        if (groupOK && groupBoss.tmpl.size() == 4
+                    && !groupBoss.abil.empty()) {
+            const Spec& sp = groupBoss.abil[0];
+
+            checkPrice(sp.sumTotal() == 10);
+            checkPrice(sp.sumMore.size() == 3);
+            checkPrice(sp.sumCost == 6 * tri(groupStats[0]) + 2);
+
+            for (int i = 0; i < 4; i++)
+                checkPrice(groupBoss.tmpl[i].cost ==
+                           6 * tri(groupStats[i]) + 2);
+
+            if (sp.sumMore.size() == 3) {
+                for (int i = 0; i < 3; i++) {
+                    checkPrice(sp.sumMore[i][1] == i+2);
+                    checkPrice(sp.sumMore[i][2] ==
+                               6 * tri(groupStats[i+1]) + 2);
+                }
+            }
+
+            checkPrice(sp.price > 0);
+            checkPrice(emptyOK && groupBoss.hp <= empty.hp);
+        }
+
+        printf("A2: проверок цены %d, ошибок %d\n",
+               priceChecks, priceFailures);
+
         T("T208", "§16 призыв у персонажа: группы разных приспешников из конструктора, цена, призыв ставит все группы; превращение из конструктора; смешанные призывы у генератора",
-          parse && price && wolves == 2 && skels == 1 && mixed > 0,
+          parse && price && wolves == 2 && skels == 1 && mixed > 0 && priceFailures == 0,
           fmt("разбор %d (%s%s%s), цена %d, волков %d, скелетов %d, смешанных призывов у генератора %d из 3000", parse, e1.c_str(), e2.c_str(), e3.c_str(), price, wolves, skels, mixed));
     }
     // T209: нарастающая стойкость (этап 7) — паралич СЛ 20 на 10 раундов: без стойкости держался бы ~8 раундов из 10, с ней

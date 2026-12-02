@@ -15,6 +15,17 @@ void takeTurn(World& w, int idx) {
     if (!beginTurn(w, idx, ts)) return;
     Fighter& me = w.f[idx];
     if (forcedFlee(w, idx, ts)) return;
+    auto finishTurn = [&] { sendRuleRequest(w,idx,ts); endOfTurn(me); };
+    const TeamRequest req = incomingRequest(w,idx);
+    if (req.kind == RequestKind::Heal || req.kind == RequestKind::Buff) {
+        const int k = supportSpell(w,idx,req.sender,req.kind,&ts);
+        if (k >= 0) {
+            const Prim cast{PR_SPELL,k,req.sender};
+            recordPrim(idx,cast);
+            applyPrim(w,idx,ts,cast,true);
+            if (over(w) || me.hp <= 0) return;
+        }
+    }
     int speed = ts.speed;
     const int speed0 = ts.speed0;
     bool &actionUsed = ts.actionUsed, &bonusUsed = ts.bonusUsed;   // бюджет хода — общий TurnState (платит payEcon)
@@ -32,39 +43,50 @@ void takeTurn(World& w, int idx) {
             const Prim study{PR_STUDY, i};
             recordPrim(idx, study);
             if (applyPrim(w, idx, ts, study, true)) {
-                endOfTurn(me);
+                finishTurn();
                 return;
             }
         }
-        // туман войны: никого не видно — идёт к месту, где последний раз видел врага (самые свежие сведения, ближе)
-        int bk = -1;
-        for (size_t i = 0; i < w.f.size() && i < w.known[me.team].size(); i++) {
-            const auto& k = w.known[me.team][i];
-            if (w.f[i].hp <= 0 || w.f[i].team == me.team || k[2] < 0 || (k[0] == me.x && k[1] == me.y)) continue;
-            if (bk < 0 || k[2] > w.known[me.team][bk][2] ||
-                (k[2] == w.known[me.team][bk][2] && std::max(std::abs(k[0] - me.x), std::abs(k[1] - me.y)) <
-                                                         std::max(std::abs(w.known[me.team][bk][0] - me.x), std::abs(w.known[me.team][bk][1] - me.y))))
-                bk = (int)i;
+        // Ищем ближайшее пятно по его центру. Внутри него обследуем разные клетки.
+        int best = w.aw + w.ah, tx = -1, ty = -1;
+        for (int i = 0; i < (int)w.f.size(); ++i) {
+            if (!audibleEnemy(w, me, i) || (me.cond[C_CHARM] && me.charmSrc == i)) continue;
+            const HeardArea h = soundArea(w, me, w.f[i]);
+            const int x = (h.left + h.right) / 2, y = (h.top + h.bottom) / 2;
+            const int distance = std::max(std::abs(x - me.x), std::abs(y - me.y));
+            if (distance >= best) continue;
+            best = distance;
+            tx = x;
+            ty = y;
+            if (me.x >= h.left && me.x <= h.right && me.y >= h.top && me.y <= h.bottom) {
+                const int width = h.right - h.left + 1, height = h.bottom - h.top + 1;
+                const int cell = g_curRound % (width * height);
+                tx = h.left + cell % width;
+                ty = h.top + cell / width;
+            }
         }
-        if (bk >= 0 && ts.speed > 0 && !me.cond[C_FRIGHT]) {
+        if (tx >= 0 && ts.speed > 0 && !me.cond[C_FRIGHT]) {
             Fighter spot;
-            spot.x = w.known[me.team][bk][0];
-            spot.y = w.known[me.team][bk][1];
+            spot.x = tx;
+            spot.y = ty;
             moveToward(w, me, spot, 0, ts.speed, false, true);
             g_act.type = "search";
         } else
             g_act.type = "idle";
-        endOfTurn(me);
+        finishTurn();
         return;
     }
     int focus = enemies[0], fd = 1 << 30;
     for (int e : enemies) {
         int d = distFt(me, w.f[e]) - (br.focus && e < w.nLead ? me.pol->v[PO_FOCUSFT] : 0);
-        if (d < fd) {
+        // Сообщение о видимом враге помогает выбрать между равноценными целями.
+        if (d < fd || (d == fd && req.kind == RequestKind::Sight && req.target == e)) {
             fd = d;
             focus = e;
         }
     }
+    if (req.kind == RequestKind::Finish && std::find(enemies.begin(),enemies.end(),req.target) != enemies.end())
+        focus = req.target;
     // послушание миньона зависит от ХАР главного босса
     const bool obeys = !(idx >= w.nLead && br.obey < 1.0) || me.ai.unit() < br.obey;
     // приказ главного босса
@@ -489,5 +511,5 @@ void takeTurn(World& w, int idx) {
         } else if (pass == 2)
             actionUsed = true;   // всплеск не понадобился: второе действие не открывается (это не плата)
     }
-    endOfTurn(me);
+    finishTurn();
 }

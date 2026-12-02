@@ -763,8 +763,8 @@ function r3Circle(X, Y, Z, r, stroke, fill, dash, w = 2){
   for (let i = 0; i <= 64; i++){ const a = i / 64 * Math.PI * 2, p = r3P(X + Math.cos(a) * r, Y, Z + Math.sin(a) * r); if (!p.ok){ started = false; continue; } if (started) ctx.lineTo(p.x, p.y); else { ctx.moveTo(p.x, p.y); started = true; } }
   if (fill){ ctx.fillStyle = fill; ctx.fill(); } if (dash) ctx.setLineDash(dash); ctx.strokeStyle = stroke; ctx.lineWidth = w; ctx.stroke(); ctx.restore();
 }
-function r3Square(x, y, Y, n, stroke, fill){
-  const c = [[x, y], [x + n, y], [x + n, y + n], [x, y + n]].map(([a, b]) => r3P(a, Y + .01, b)); if (c.some(p => !p.ok)) return;
+function r3Square(x, y, Y, n, stroke, fill, depth = n){
+  const c = [[x, y], [x + n, y], [x + n, y + depth], [x, y + depth]].map(([a, b]) => r3P(a, Y + .01, b)); if (c.some(p => !p.ok)) return;
   ctx.save(); ctx.beginPath(); c.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); ctx.closePath();
   if (fill){ ctx.fillStyle = fill; ctx.fill(); } ctx.strokeStyle = stroke; ctx.lineWidth = 2; ctx.stroke(); ctx.restore();
 }
@@ -879,7 +879,13 @@ function r3Reach(q){
 // подсветка своего хода: дальность движения и оружия, цели, клетка под курсором с расстоянием
 function r3Turn(list, now){
   if (!G.req || G.busy || G.over) return;
-  const q = G.req, me = list.find(o => o.k === q.me); if (!me) return;
+  const q = G.req;
+  if (q.heard && curIdx === FR.length - 1) {
+    const ear = list.find(o => o.k === q.me) || R3.selfObj;
+    if (ear) for (const [x, y, right, bottom] of q.heard)
+      r3Square(x, y, ear.Y + .04, right - x + 1, '#efb65f', 'rgba(247,179,75,.19)', bottom - y + 1);
+  }
+  const me = list.find(o => o.k === q.me); if (!me) return;
   if (G.mode === 'move' && q.speedLeft >= 5){
     if (q.vt) r3Reach(q);   // режим кубов: досягаемость по дереву путей движка (подъёмы, обходы, тоннели)
     else r3Circle(me.X, me.Y + .04, me.Z, q.speedLeft / 5, 'rgba(95,208,138,.75)', 'rgba(95,208,138,.10)', [8, 6]);

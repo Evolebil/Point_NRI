@@ -313,6 +313,7 @@ int main(int argc, char** argv) {
     std::printf("Кто ходит: %s\n", pn::primNet() ? "все боссы — обученная сеть (models/nets/net_fighter_p.bin), ИНТ только игровая характеристика" : "все — правило-бот (сети нет)");
     Coef Csum{};
     int Ccnt = 0;
+    std::array<int,AT_N> updates{};
     for (int it = 0; it < iters; it++) {
         PassRes R = pass(C, perB);
         for (int a = 0; a < AT_N; a++) abilAtom[a] = abilAtom[a] || (R.useDen[a] > 0 && a != AT_WPNRANGE && a != AT_SPEED);
@@ -337,6 +338,7 @@ int main(int argc, char** argv) {
         }
         if (it < iters - 1) {
             for (int a = 0; a < AT_N; a++) {
+                if (AD[a].mode == 2 || deprecatedAtom(a)) continue;
                 double f = 1.0;
                 // показатель: слабее призыватели на больших бюджетах → цена там дешевле
                 if (AD[a].mode == 5) {
@@ -353,7 +355,9 @@ int main(int argc, char** argv) {
                 else if (AD[a].mode == 4 && R.nv[a] > 0)
                     f = std::clamp(1.0 - (R.wr[a] - 0.5) * 1.2, 0.75, 1.3);
                 if (useThr(a) >= 0 && R.use[a] < useThr(a)) f = std::max(f, 1.0);   // №6: не пользуются — не дешевле
-                C[a] = std::clamp(C[a] * f, AD[a].lo, AD[a].hi);
+                const double next = std::clamp(C[a] * f, AD[a].lo, AD[a].hi);
+                updates[a] += next != C[a];
+                C[a] = next;
             }
         }
     }
@@ -369,11 +373,17 @@ int main(int argc, char** argv) {
     std::printf(
         "\n=== Итог (усреднённые цены, контрольный прогон x2): коэф, винрейт среднее [мин..макс по бюджетам] ===\n");
     for (int a = 0; a < AT_N; a++) {
+        if (deprecatedAtom(a)) continue;
+        if ((AD[a].mode == 0 || AD[a].mode == 4) && !F.nv[a]) {
+            std::printf("  %s %.4f -> %.4f  недостаточно наблюдений в контроле, носителей %d, поправок %d\n",
+                        AD[a].name,start[a],C[a],F.gm[a],updates[a]);
+            continue;
+        }
         char us[48] = "";
         if (useThr(a) >= 0)   // используемость: доля (дальность, скорость) или применений за бой
             std::snprintf(us, sizeof us, useThr(a) < 0.08 ? "  исп. %.1f%%" : "  исп. %.2f/бой", useThr(a) < 0.08 ? 100 * F.use[a] : F.use[a]);
-        std::printf("  %-52s %8.2f -> %8.2f   %5.1f%% [%5.1f..%5.1f]  n=%d%s\n", AD[a].name, start[a], C[a],
-                    100 * F.wr[a], F.nv[a] ? 100 * F.wlo[a] : 0.0, F.nv[a] ? 100 * F.whi[a] : 0.0, F.gm[a], us);
+        std::printf("  %-52s %8.2f -> %8.2f   %5.1f%% [%5.1f..%5.1f]  n=%d%s  групп %d, поправок %d\n", AD[a].name, start[a], C[a],
+                    100 * F.wr[a], F.nv[a] ? 100 * F.wlo[a] : 0.0, F.nv[a] ? 100 * F.whi[a] : 0.0, F.gm[a], us,F.nv[a],updates[a]);
     }
     std::printf("\nИспользование (№6, контрольный прогон): %s\n", useStr(F).c_str());
     for (int a = 0; a < AT_N; a++)

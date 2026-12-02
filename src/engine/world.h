@@ -139,6 +139,15 @@ struct Illusion {
     bool concentration;
     std::vector<int> recognized;
 };
+enum class RequestKind { None, Heal, Buff, Sight, Finish };
+struct RequestStats {
+    std::array<int,5> sent{}, answered{};
+};
+struct TeamRequest {
+    RequestKind kind = RequestKind::None;
+    int sender = -1;
+    int target = -1;
+};
 struct World {
     std::vector<Illusion> illusions;
     // diff — труднопроходимая местность, dark — тьма
@@ -173,13 +182,16 @@ struct World {
     int chasePrey = -1;
     // cmd — цель, выбранная главным боссом команды: миньоны бьют её
     std::vector<Fighter> f;
+    RequestStats requestStats;
+    unsigned requestTeams = 3;
+    bool learnedRequests = true;
+    std::vector<bool> previousSight[2];
+    std::vector<TeamRequest> requests;   // по одному сообщению на место ведущего, только в 2×2
     int cmd[MAXT] = {};   // по команде (заполняется в начале боя)
     // динамические изменения арены от способностей: {x, y, вид (1 временная стена, 2 труднопроходимая местность, 3 тьма), раундов до исчезновения (−1 навсегда)}
     std::vector<std::array<int, 4>> dyn;
     // туман войны (v21, №12): что сторона знает о врагах — {x, y, раунд, когда видели} по индексу бойца (−1 — не знает);
-    // раунд, когда сторона последний раз видела хоть одного врага
     std::vector<std::array<int, 3>> known[MAXT];
-    int knownRound[MAXT] = {};
     // команды (v21): бойцы 0..nLead−1 — главные (из состава боя), остальные — приспешники; nTeams — команд в бою; kills —
     // убитых врагов на счету команды (очки, если бой дошёл до предела раундов)
     int nTeams = 2, nLead = 2;
@@ -743,7 +755,7 @@ static void pathTree(const World& w, const Fighter& f, PathTree& T) {
         T.cost[ti(c)] = pdCost[c];
     }
 }
-static void pathTo(const World& w, const Fighter& f, int tx, int ty, std::vector<PStep>& path) {
+static void pathTo(const World& w, const Fighter& f, int tx, int ty, std::vector<PStep>& path, bool freeLanding = false) {
     path.clear();
     if (w.vx) { vxPathTo(w, f, tx, ty, path); return; }   // режим кубов: Дейкстра по узлам-кубам
     if (f.x == tx && f.y == ty) return;
@@ -759,6 +771,10 @@ static void pathTo(const World& w, const Fighter& f, int tx, int ty, std::vector
     }
     const int goal = ty * W + tx, from = f.y * W + f.x + (f.up ? W * W : 0);
     // крупный идёт левой верхней клеткой в цель; если там не встать (стена, край, дерево) — до узла, где его квадрат накрывает цель
+    // При движении к клетке с двумя ярусами ищем свободный ярус,
+    // даже если на другом стоит известный враг.
+    // Для хода в клетку проверяется пересечение тел и на пути, и в конце.
+    // Летун может делить координаты цели с наземным врагом на одном ярусе.
     const bool cover = fpFull(f) > 1 && !nodeOK(w, f, tx, ty, 0) && !nodeOK(w, f, tx, ty, 1);
     std::vector<int> foes;   // известные враги, которых путь обходит (первый проход)
     auto foeUnder = [&](int x, int y, int l, int st) {   // f в узле (x, y, l) задевает известного врага (квадрат и высота)
@@ -780,7 +796,7 @@ static void pathTo(const World& w, const Fighter& f, int tx, int ty, std::vector
             for (size_t i = 0; i < w.f.size(); i++) {
                 const Fighter& g = w.f[i];
                 // враг, чей квадрат накрывает цель пути, не обходится (к нему и идём — как раньше в саму клетку цели)
-                if (g.hp > 0 && g.team != f.team && (!inWorld || isKnown(w, f.team, (int)i)) && !fpOverlap(g.x, g.y, fpN(g), tx, ty, 1) && (foes.push_back((int)i), true))
+                if (g.hp > 0 && g.team != f.team && (!inWorld || isKnown(w, f.team, (int)i)) && (freeLanding || !fpOverlap(g.x, g.y, fpN(g), tx, ty, 1)) && (foes.push_back((int)i), true))
                     for (int dy = 0; dy < fpN(g); dy++)
                         for (int dx = 0; dx < fpN(g); dx++)
                             if (g.x + dx < W && g.y + dy < W) pdFoe[(g.y + dy) * W + g.x + dx] = st;
@@ -814,7 +830,7 @@ static void pathTo(const World& w, const Fighter& f, int tx, int ty, std::vector
                     for (int nl = 0; nl < 2; nl++) {
                         const int nx = x + dx, ny = y + dy, cell = ny * W + nx, n = cell + nl * W * W;
                         if ((!dx && !dy) || !stepOK(w, f, x, y, l, nx, ny, nl)) continue;
-                        if (pass == 0 && cell != goal && foeUnder(nx, ny, nl, st)) {
+                        if (pass == 0 && (freeLanding || cell != goal) && foeUnder(nx, ny, nl, st)) {
                             skipped = true;
                             continue;
                         }
@@ -837,9 +853,9 @@ static void pathTo(const World& w, const Fighter& f, int tx, int ty, std::vector
         return;
     }
 }
-static bool enemyAt(const World& w, const Fighter& f, int x, int y) {
+static bool enemyAt(const World& w, const Fighter& f, int x, int y, int layer) {
     for (auto& g : w.f)
-        if (g.team != f.team && touchesAt(w, f, x, y, fL(w, f), g)) return true;
+        if (g.team != f.team && touchesAt(w, f, x, y, layer, g)) return true;
     return false;
 }
 // Куда дойдёт f, если идёт к t, пока не окажется в desiredFt от него (и, если needLos, не увидит его), не дальше speed фт:
@@ -856,7 +872,7 @@ std::pair<int, int> planStop(const World& w, const Fighter& f, const Fighter& t,
     for (auto& c : path) {
         if (c.first == t.x && c.second == t.y && !enterTarget) break;
         const int cost = stepCostL(w, f, px, py, pl, c.first, c.second, c.l);
-        if (left < cost || enemyAt(w, f, c.first, c.second)) break;
+        if (left < cost || enemyAt(w, f, c.first, c.second, c.l)) break;
         px = c.first;
         py = c.second;
         pl = c.l;
@@ -881,12 +897,12 @@ int moveToCell(World& w, Fighter& f, int cx, int cy, int speed, const PStep* lan
     if (speed <= 0 || (f.x == cx && f.y == cy && !(w.vx && g_vxTz >= 0 && g_vxTz != f.z))) return 0;   // режим кубов: вверх-вниз в своей клетке
     std::vector<PStep> path;
     if (landing) path.push_back(*landing);
-    else pathTo(w, f, cx, cy, path);
+    else pathTo(w, f, cx, cy, path, true);
     int left = speed;
     for (auto& c : path) {
         const int cost = landing ? speed : stepCostL(w, f, f.x, f.y, fL(w, f), c.first, c.second, c.l);
         if (left < cost) break;
-        if (enemyAt(w, f, c.first, c.second)) {
+        if (enemyAt(w, f, c.first, c.second, c.l)) {
             // упёрся в невидимого (неизвестного) врага: он становится известен команде, попытка стоит 5 фт
             for (size_t i = 0; i < w.f.size(); i++) {
                 const Fighter& g = w.f[i];

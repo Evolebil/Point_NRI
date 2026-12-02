@@ -10,6 +10,27 @@ const double CD_W[3] = {0.55, 0.45, 0.70};
 inline double condDefPrice(const Coef& C, int trig, int scope) {
     return C[AT_CONDDEF] * scl(AT_CONDDEF) * 5.0 * (scope == 1 ? 1.0 : g_nmShare) * CD_W[trig - 1];
 }
+// Сохраняем форму и эффекты. Проверяем только разрешённые генератором размеры.
+static void fitAreaToBudget(Spec& s, const Coef& C, long long available) {
+    if (s.self || s.radius <= 0 || s.price <= available || available < 1) return;
+    const bool directional = s.shape == SH_CONE || s.shape == SH_LINE;
+    const int step = directional ? 10 : 5;
+    int low = s.terr && !directional ? 2 : 1;
+    int high = (s.radius - 1) / step;
+    Spec candidate = s;
+    while (low <= high) {
+        const int mid = low + (high - low) / 2;
+        candidate.radius = mid * step;
+        if (directional) candidate.range = candidate.radius;
+        candidate.price = specPrice(candidate, C);
+        if (candidate.price <= available) {
+            s = candidate;
+            low = mid + 1;
+        } else {
+            high = mid - 1;
+        }
+    }
+}
 Boss makeBoss(long long budget, const Coef& C, bool allowSummon, bool force = false);
 Boss makeBossOnce(long long budget, const Coef& C, bool allowSummon, bool force) {
     // минимальный бюджет босса
@@ -308,7 +329,11 @@ Boss makeBossOnce(long long budget, const Coef& C, bool allowSummon, bool force)
         else if (r.what == E_POWER)
             r.n = magN(MG_RUN, 1, 20);
         if (!r.once && r.what != E_ADVVSME && bern(BP_RAURA, 0.15)) r.allyR = magN(MG_RAURA, 5, MAX_FT_G, 5);   // аура и на своих
-        const long long pr = rulePrice(r, b, C);
+        const bool drawback = r.what == E_ACMINUS || r.what == E_DISATK || r.what == E_ADVVSME;
+        if (drawback && std::any_of(b.rules.begin(), b.rules.end(), [&](const Rule& q) { return q.what == r.what; })) continue;
+        // Доспех и щит выбираются позже. Возврат за их отсутствие выдаёт пересчёт по готовому телу.
+        const bool pendingArmor = drawback && (r.when == W_UNARMORED || r.when == W_NOSHIELD);
+        const long long pr = pendingArmor ? 0 : rulePrice(r, b, C);
         if (pr < 0) {
             spent += pr;
             passLeft -= pr;
@@ -355,7 +380,7 @@ Boss makeBossOnce(long long budget, const Coef& C, bool allowSummon, bool force)
         long long extra = 0;
         int newL = 0, newN = 0;
         // способность за ячейку: уровень ячейки по силе способности; пул ячеек этого уровня покупается один раз
-        if (s.uses >= UNL && !s.recharge && bern(BP_SLOT, 0.25)) {
+        if (s.uses >= UNL && !s.recharge && !s.inAttack && bern(BP_SLOT, 0.25)) {   // «вместо одной атаки» и ячейка несовместимы (char_spec.h)
             int lvl = std::clamp(1 + (int)(s.price / (0.04 * budget)), 1, 9);
             Spec t = s;
             t.slotLvl = lvl;
@@ -376,7 +401,33 @@ Boss makeBossOnce(long long budget, const Coef& C, bool allowSummon, bool force)
                 newL = 0;
         }
         const long long fee = abilFee(C, b.abil.size() + 1) - abilFee(C, b.abil.size());   // наценка за очередную способность
+        const int proposedRadius = s.radius;
+        bool simplified = false;
+        fitAreaToBudget(s, C, (long long)passLeft - extra - fee);
+        // До отказа от дорогой атаки проверяем простую версию выбранной
+        // области: один заряд, базовая кость того же типа и та же местность.
+        if (s.price + extra + fee > passLeft && !s.self && !s.slotLvl && s.radius > 0 && s.dmgN > 0) {
+            Spec basic;
+            basic.delivery = s.delivery;
+            basic.saveStat = s.saveStat;
+            basic.dtype = s.dtype;
+            basic.dmgN = 1;
+            basic.dmgS = DICE[0];
+            basic.shape = s.shape;
+            basic.radius = s.radius;
+            basic.range = s.range;
+            basic.ground = s.ground;
+            basic.selective = s.selective;
+            basic.terr = s.terr;
+            basic.bonus = s.bonus;
+            basic.react = s.react;
+            basic.uses = 1;
+            basic.price = specPrice(basic, C);
+            fitAreaToBudget(basic, C, (long long)passLeft - fee);
+            if (basic.price + fee <= passLeft) { s = basic; simplified = true; }
+        }
         if (s.price + extra + fee <= passLeft && buy((double)(s.price + extra + fee))) {
+            b.fittedArea |= simplified || s.radius < proposedRadius;
             b.abil.push_back(s);
             g_bstate.nAbil = (int)b.abil.size();
             markSpec(s, b.atoms);
@@ -663,7 +714,7 @@ Boss makeBossOnce(long long budget, const Coef& C, bool allowSummon, bool force)
         long long avail = remain - b.wcost - b.acost - b.rcost;
         auto addSpec = [&](Spec sp) {
             if (b.abil.size() >= 12) return false;
-            sp.price = specPrice(sp, C);
+            sp.price = specPrice(sp, C, permanentDamageImmunity(b));
             const long long fee = abilFee(C, b.abil.size() + 1) - abilFee(C, b.abil.size());
             if (sp.price + fee > avail / 3) return false;
             avail -= sp.price + fee;
@@ -701,7 +752,7 @@ Boss makeBossOnce(long long budget, const Coef& C, bool allowSummon, bool force)
         if (b.wRange > 5 && bern(BP_WLONG, 0.50)) {
             const int lng = magN(MG_WLONG, std::min(b.wRange + 5, MAX_FT_G), MAX_FT_G, 5);
             const long long lp = weaponLongPrice(C, b.wN, b.wS, b.wRange, lng, b.reach, b.wAtt);
-            if (lp <= avail / 4) {
+            if (lng > b.wRange && lp <= avail / 4) {
                 b.wLong = lng;
                 b.wcost += lp;
                 avail -= lp;
@@ -809,6 +860,9 @@ Boss makeBossOnce(long long budget, const Coef& C, bool allowSummon, bool force)
         if (t.what == X_COND || t.what == X_SELFCOND) t.cond = 1 + catN(BC_COND, C_N - 1);
         if (bern(BP_TRIGLIM, 0.5)) t.uses = magN(MG_TRIGU, 1, MAX_COUNT_G);
         if (t.what == X_STAY1) t.uses = 1;
+        if (t.what == X_SELFCOND && std::any_of(b.trigs.begin(), b.trigs.end(), [&](const Trig& q) {
+            return q.what == X_SELFCOND && q.cond == t.cond;
+        })) continue;
         const long long tp = trigPrice(t, b, C);   // после оружия: атака бонусом стоит по цене удара оружием
         if (tp > (remain - b.wcost - b.acost - b.rcost) / 5) continue;
         remain -= tp;

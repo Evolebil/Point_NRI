@@ -140,7 +140,7 @@ inline std::string endStateJson(const EndState& e) {
     for (size_t k = 0; k < e.usesSpent.size(); k++) s += (k ? "," : "") + std::to_string(e.usesSpent[k]);
     return s + "]}";
 }
-int fightRoster(const std::vector<RosterEntry>& R, std::vector<std::string>* log, std::string* mapJsonOut, const Pol* polA, const Pol* polB) {
+int fightRoster(const std::vector<RosterEntry>& R, std::vector<std::string>* log, std::string* mapJsonOut, const Pol* polA, const Pol* polB, unsigned requestTeams = 3, RequestStats* requestStats = nullptr, bool learnedRequests = true) {
     const int N = (int)R.size();
     int nT = 0;
     for (auto& e : R) nT = std::max(nT, e.team + 1);
@@ -148,7 +148,9 @@ int fightRoster(const std::vector<RosterEntry>& R, std::vector<std::string>* log
     const bool duel = N == 2 && R[0].team == 0 && R[1].team == 1 && !g_human.multi;   // комната — всегда по правилам команд
     const Boss& A = *R[0].b;
     const Boss& B = *R[std::min(1, N - 1)].b;
-    AutoNet autoNet(A, B);   // бойцы с ИНТ >= 12 ходят по сети, если она загружена
+    const bool isTwoPairs = N == 4 && nT == 2 &&
+        std::count_if(R.begin(),R.end(),[](const RosterEntry& e){ return e.team == 0; }) == 2;
+    AutoNet autoNet(R, isTwoPairs);   // бойцы с ИНТ >= 12 ходят по сети, если она загружена
     for (auto& u : g_use)
         for (auto& x : u) x = 0;
     for (auto& u : g_castAtom)
@@ -158,6 +160,11 @@ int fightRoster(const std::vector<RosterEntry>& R, std::vector<std::string>* log
     struct CurWReset { ~CurWReset() { g_curW = nullptr; } } curWReset;
     w.f.clear();
     w.nLead = N;
+    const bool pairedTeams = requestTeams && isTwoPairs;
+    w.requestStats = {};
+    w.requests.assign(pairedTeams ? N : 0, {});
+    w.requestTeams = requestTeams;
+    w.learnedRequests = learnedRequests;
     w.nTeams = nT;
     for (int t = 0; t < MAXT; t++) w.kills[t] = 0;
     w.f.reserve(N + (size_t)N * std::max(0, limits().sumFightBoss));   // все приспешники под потолком: ссылки на бойцов не ломаются
@@ -242,7 +249,8 @@ int fightRoster(const std::vector<RosterEntry>& R, std::vector<std::string>* log
         f.b = *R[i].b;
         f.team = R[i].team;
         f.pol = duel ? (i == 0 ? (polA ? polA : &g_pol) : (polB ? polB : &g_pol)) : &g_pol;
-        f.rl = duel && (g_rlTeam[i] || autoNet.controls(i));
+        f.rl = duel ? (g_rlTeam[i] || autoNet.controls(i)) :
+               (pn::g_pctx && i < (int)pn::g_pctx->seats.size() && pn::g_pctx->seats[i].active);
         f.hp = f.maxHp = f.b.hp;
         f.x = px[i];
         f.y = py[i];
@@ -293,15 +301,17 @@ int fightRoster(const std::vector<RosterEntry>& R, std::vector<std::string>* log
             }
         g_curW = cw0;
     }
-    // туман войны: в начале боя стороны знают, где стоит противник (бой начался), дальше — только то, что видят
+    // туман войны: при расстановке в память стороны попадают только видимые враги
     g_curRound = 0;
     for (int t = 0; t < MAXT; t++) {
         w.known[t].assign(t < nT ? w.f.size() : 0, {-1, -1, -1});
-        w.knownRound[t] = 0;
     }
-    for (int i = 0; i < N; i++)
-        for (int j = 0; j < N; j++)
-            if (w.f[i].team != w.f[j].team) revealTo(w, w.f[i].team, j);
+    for (int t = 0; t < nT; ++t) updateKnown(w, t);
+    if (pairedTeams) for (int t = 0; t < 2; ++t) {
+        w.previousSight[t].resize(w.f.size());
+        for (int j = 0; j < (int)w.f.size(); ++j)
+            w.previousSight[t][j] = w.f[j].team != t && teamSees(w,t,w.f[j]);
+    }
     g_evPending.clear();
     g_evLog = log != nullptr;
     if (g_evLog) {   // порядок ходов для показа: [боец, итог броска инициативы]
@@ -399,10 +409,6 @@ int fightRoster(const std::vector<RosterEntry>& R, std::vector<std::string>* log
         w.illusions.erase(std::remove_if(w.illusions.begin(), w.illusions.end(), [&](const Illusion& im) {
             return im.until <= rr;
         }), w.illusions.end());
-        for (int t = 0; t < nT; t++)   // предохранитель тумана: 5 раундов не знает ни одного врага — слышит, где они
-            if (rr - w.knownRound[t] >= 5)
-                for (size_t k = 0; k < w.f.size(); k++)
-                    if (w.f[k].hp > 0 && w.f[k].team != t) revealTo(w, t, (int)k);
         std::vector<int> order;
         for (size_t i = 0; i < w.f.size(); i++)
             if (w.f[i].hp > 0 && !w.f[i].fresh) order.push_back((int)i);
@@ -415,6 +421,7 @@ int fightRoster(const std::vector<RosterEntry>& R, std::vector<std::string>* log
                 if (w.chaseOn) applyComplication(w, w.f[i], w.f[i].comp);
                 w.f[i].comp = 0;
             }
+            if (pairedTeams) expireTeamRequests(w);
             w.f[i].inTurn = true;
             updateKnown(w, w.f[i].team);   // что сторона видит к началу хода бойца
             g_srcIdx = i;   // урон в этот ход наносит боец i (для реакции «мне нанесли урон»)
@@ -438,6 +445,14 @@ int fightRoster(const std::vector<RosterEntry>& R, std::vector<std::string>* log
                     pn::netTurnP(w, i);
                 else
                     takeTurn(w, i);
+                if (pairedTeams) expireTeamRequests(w,i);
+                if (pairedTeams && i < N) {
+                    const int team = w.f[i].team;
+                    auto& sight = w.previousSight[team];
+                    sight.resize(w.f.size());
+                    for (int j = 0; j < (int)w.f.size(); ++j)
+                        sight[j] = w.f[j].team != team && presentForRequest(w.f[j]) && teamSees(w,team,w.f[j]);
+                }
                 if (w.f[i].extraTurns <= 0 || w.f[i].hp <= 0 || over(w)) break;
                 w.f[i].extraTurns--;
                 emitFrame(r + 1, i, 0);
@@ -488,12 +503,17 @@ int fightRoster(const std::vector<RosterEntry>& R, std::vector<std::string>* log
             if (f.b.abil[k].uses < UNL && !f.b.abil[k].recharge) e.usesSpent[k] = std::max(0, f.b.abil[k].uses - f.uses[k]);
         g_endState.push_back(e);
     }
-    g_lastHp[0] = (double)w.f[0].hp / std::max(1, w.f[0].maxHp);
-    g_lastHp[1] = (double)w.f[1].hp / std::max(1, w.f[1].maxHp);
+    if (pn::g_pctx && !pn::g_pctx->seats.empty()) {
+        for (int t = 0; t < 2; ++t) g_lastHp[t] = pn::leadHpShare(w, t);
+    } else {
+        g_lastHp[0] = (double)w.f[0].hp / std::max(1, w.f[0].maxHp);
+        g_lastHp[1] = (double)w.f[1].hp / std::max(1, w.f[1].maxHp);
+    }
     g_fightInfo.rounds = rr;
     auto finish = [&](int res, int reason) {
         g_fightInfo.result = res;
         g_fightInfo.reason = reason;
+        if (requestStats) *requestStats = w.requestStats;
         return res;
     };
     if (!duel) {   // несколько команд: последняя в строю; иначе — очки

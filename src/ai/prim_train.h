@@ -76,9 +76,10 @@ static std::string strangeWin(int r, int learner, uint64_t seed, long long B) {
 struct Episode {
     Traj tr;
     int result = 0;   // 1 победа сети
-    long long rounds = 0, steps = 0, illegal = 0;
+    long long rounds = 0, steps = 0, illegal = 0, partnerCasts = 0;
     long long turns = 0, movedTurns = 0, capHits = 0, forcedEnds = 0, endBlocked = 0;   // метрики хода (шаг 4)
     std::string strange;
+    std::vector<Traj> teamTraj;   // по одному элементу на ведущего в порядке состава
     Traj tr2;   // бой сети против самой себя: решения второй стороны (тоже учатся)
     int bcat = 0;   // чьи боссы: 0 оба от генератора, 1 у сети босс Сборщика, 2 у соперника босс Сборщика, 3 оба от Сборщиков
 };
@@ -96,7 +97,18 @@ struct WinSplit {
         return "обычные " + str(0) + ", у сети босс Сборщика " + str(1) + ", у соперника босс Сборщика " + str(2) + ", оба от Сборщиков " + str(3);
     }
 };
-static Episode runEpisode(const Coef& C, const PNet& net, const PNet* opp, uint64_t seed, bool greedy, bool record, const Hyper& hp) {
+// Последнее решение каждого участника получает исход его команды.
+static void finishTrajectory(Traj& tr, pn::Side& seat, int team, int winner, const Hyper& hp) {
+    tr.outcome = winner == team;
+    tr.d = std::move(seat.traj);
+    if (tr.d.empty()) return;
+    const double own = std::max(0.0, g_lastHp[team]);
+    const double foe = std::max(0.0, g_lastHp[1 - team]);
+    tr.d.back().reward += (float)((tr.outcome ? 1 : -1) - seat.prevPhi +
+        hp.tradeD * (seat.prevFoe - foe) - hp.tradeT * (seat.prevOwn - own));
+}
+static Episode runEpisode(const Coef& C, const PNet& net, const PNet* opp, uint64_t seed, bool greedy, bool record, const Hyper& hp,
+                          bool teams = false, const PNet* partner = nullptr) {
     Episode ep;
     const long long B = budgetOf(seed);
     rng.seed(seed);
@@ -123,38 +135,57 @@ static Episode runEpisode(const Coef& C, const PNet& net, const PNet* opp, uint6
         ctx.side[1 - learner].net = opp;
         ctx.side[1 - learner].record = record && self;
     }
-    pn::g_pctx = &ctx;
-    g_rlTeam[learner] = true;
-    g_rlTeam[1 - learner] = opp != nullptr;
     const long long r0 = g_rounds;
-    const int r = fight(A, Bo);
-    g_rlTeam[0] = g_rlTeam[1] = false;
+    int r;
+    pn::g_pctx = &ctx;
+    if (teams) {
+        Boss allies[2];
+        makePair(B, C, allies[0], allies[1]);
+        prepBosses(allies[0], allies[1], learner, opp ? 16 : 10);
+        allies[learner].stats[INT] = partner ? 16 : 10;
+        std::vector<RosterEntry> roster{{&A,0},{&Bo,1},{&allies[0],0},{&allies[1],1}};
+        const PNet* controllers[4] = {nullptr, nullptr, nullptr, nullptr};
+        controllers[learner] = &net;
+        controllers[1 - learner] = opp;
+        controllers[2 + learner] = partner;
+        controllers[3 - learner] = opp;
+        const int offset = mix(seed, 17) % 4;
+        std::rotate(roster.begin(), roster.begin() + offset, roster.end());
+        std::rotate(controllers, controllers + offset, controllers + 4);
+        ctx.seats.resize(roster.size());
+        for (size_t i = 0; i < roster.size(); ++i) {
+            auto& seat = ctx.seats[i];
+            seat.net = controllers[i];
+            seat.active = seat.net != nullptr;
+            seat.record = record && seat.net == &net;
+        }
+        r = fightRoster(roster, nullptr, nullptr, nullptr, nullptr);
+        if (record) {
+            ep.teamTraj.resize(roster.size());
+            for (size_t i = 0; i < roster.size(); ++i)
+                finishTrajectory(ep.teamTraj[i], ctx.seats[i], roster[i].team, r, hp);
+        }
+    } else {
+        g_rlTeam[learner] = true;
+        g_rlTeam[1 - learner] = opp != nullptr;
+        r = fight(A, Bo);
+        g_rlTeam[0] = g_rlTeam[1] = false;
+    }
     pn::g_pctx = nullptr;
     ep.result = r == learner ? 1 : 0;
     ep.rounds = g_rounds - r0;
     ep.steps = ctx.steps;
+    ep.partnerCasts = ctx.partnerCasts;
     ep.illegal = ctx.illegal;
     ep.turns = ctx.turns;
     ep.movedTurns = ctx.movedTurns;
     ep.capHits = ctx.capHits;
     ep.forcedEnds = ctx.forcedEnds;
     ep.endBlocked = ctx.endBlocked;
-    ep.strange = strangeWin(r, learner, seed, B);
-    if (record) {
-        pn::Side& sd = ctx.side[learner];
-        ep.tr.d = std::move(sd.traj);
-        ep.tr.outcome = ep.result;
-        // доля ХП в конце: своя минус вражья — для последнего отрезка обмена уроном
-        const double hpL = std::max(0.0, g_lastHp[learner]), hpO = std::max(0.0, g_lastHp[1 - learner]);   // как в potential: ХП не ниже 0
-        if (!ep.tr.d.empty())   // Φ(конец) = 0, исход ±1; последний отрезок обмена уроном
-            ep.tr.d.back().reward += (float)((ep.result ? 1.0 : -1.0) - sd.prevPhi + hp.tradeD * (sd.prevFoe - hpO) - hp.tradeT * (sd.prevOwn - hpL));
-        if (self) {   // вторая сторона: ничья (в том числе предел раундов) — поражение и для неё
-            pn::Side& s2 = ctx.side[1 - learner];
-            ep.tr2.d = std::move(s2.traj);
-            ep.tr2.outcome = r == 1 - learner ? 1 : 0;
-            if (!ep.tr2.d.empty())
-                ep.tr2.d.back().reward += (float)((ep.tr2.outcome ? 1.0 : -1.0) - s2.prevPhi + hp.tradeD * (s2.prevFoe - hpL) - hp.tradeT * (s2.prevOwn - hpO));
-        }
+    if (!teams) ep.strange = strangeWin(r, learner, seed, B);
+    if (record && !teams) {
+        finishTrajectory(ep.tr, ctx.side[learner], learner, r, hp);
+        if (self) finishTrajectory(ep.tr2, ctx.side[1 - learner], 1 - learner, r, hp);
     }
     return ep;
 }
@@ -200,7 +231,7 @@ static void bcHook(World& w, int idx, const TurnState& ts, const Prim* p) {
         s->skipKind[p ? p->kind : PR_END]++;
         return;
     }
-    const double phi = pn::potential(w, me.team);
+    const double phi = w.nLead == 4 ? pn::leadHpShare(w,me.team) - pn::leadHpShare(w,1-me.team) : pn::potential(w, me.team);
     if (s->hasPrev && !s->tr.d.empty()) s->tr.d.back().reward += (float)(s->gamma * phi - s->prevPhi);
     s->prevPhi = phi;
     s->hasPrev = true;
@@ -208,7 +239,7 @@ static void bcHook(World& w, int idx, const TurnState& ts, const Prim* p) {
     s->tr.d.push_back(std::move(d));
 }
 // бой бота против бота: ходы стороны learner пишутся примитивами, затем повтор с крючком — цепочка меток
-static Traj bcEpisode(const Coef& C, uint64_t seed, long long& skipped) {
+static Traj bcEpisode(const Coef& C, uint64_t seed, long long& skipped, bool teams) {
     const long long B = budgetOf(seed);
     const int learner = (int)(mix(seed, 6) & 1);
     PrimLog L;
@@ -220,7 +251,16 @@ static Traj bcEpisode(const Coef& C, uint64_t seed, long long& skipped) {
         prepBosses(A, Bo, learner, 10);
         (learner ? Bo : A).stats[INT] = 10;   // учитель — правило-бот среднего ИНТ
         g_primLog = &L;
-        const int r = fight(A, Bo);
+        int r;
+        if (teams) {
+            Boss ally, enemy;
+            makePair(B,C,ally,enemy);
+            pn::Ctx teacher;
+            auto* previous = pn::g_pctx;
+            pn::g_pctx = &teacher;
+            r = fightRoster({{&A,0},{&Bo,1},{&ally,0},{&enemy,1}},nullptr,nullptr,nullptr,nullptr);
+            pn::g_pctx = previous;
+        } else r = fight(A, Bo);
         g_primLog = nullptr;
         return r;
     };
@@ -388,6 +428,7 @@ static bool loadState(const std::string& fn, AdamState& a, AdamState& b, int& it
 // Проверка на отложенных боях: свои зёрна (не встречаются в обучении), сеть выбирает жадно
 // ---------------------------------------------------------------------------------------------------------------------
 struct EvalRes {
+    long long partnerCasts = 0;
     double win = 0, rounds = 0, steps = 0;
     long long illegal = 0;
     long long turns = 0, movedTurns = 0, capHits = 0, forcedEnds = 0, endBlocked = 0;
@@ -395,16 +436,17 @@ struct EvalRes {
     std::vector<std::string> strange;
     WinSplit byBoss;
 };
-static EvalRes evaluate(const Coef& C, const PNet& net, int N, uint64_t base) {
+static EvalRes evaluate(const Coef& C, const PNet& net, int N, uint64_t base, bool teams = false) {
     std::vector<Episode> eps(N);
     Hyper hp;
-    parallelFor(N, [&](int i) { eps[i] = runEpisode(C, net, nullptr, mix(base, i), true, false, hp); });
+    parallelFor(N, [&](int i) { eps[i] = runEpisode(C, net, nullptr, mix(base, i), true, false, hp, teams); });
     EvalRes r;
     r.n = N;
     for (auto& e : eps) {
         r.win += e.result;
         r.rounds += e.rounds;
         r.steps += e.steps;
+        r.partnerCasts += e.partnerCasts;
         r.illegal += e.illegal;
         r.turns += e.turns;
         r.movedTurns += e.movedTurns;
@@ -427,7 +469,7 @@ static void logStrange(const std::string& fn, int iter, const std::vector<std::s
     for (auto& s : v) f << "итерация " << iter << ": " << s << "\n";
 }
 
-static int bcMain(int argc, char** argv) {
+static int bcMain(int argc, char** argv, bool teams = false) {
     if (argc < 6) return 1;
     const int fights = std::atoi(argv[2]), passes = std::atoi(argv[3]);
     const uint64_t seed = std::strtoull(argv[4], nullptr, 10);
@@ -447,22 +489,30 @@ static int bcMain(int argc, char** argv) {
     for (int pass = 0; pass < passes; pass++) {
         double acc = 0, loss = 0;
         long long steps = 0, skipped = 0;
+        std::array<int,4> requestLabels{};
         for (int b0 = 0; b0 < fights; b0 += chunk) {
             const int n = std::min(chunk, fights - b0);
             std::vector<Traj> trs(n);
             std::vector<long long> sk(n, 0);
-            parallelFor(n, [&](int i) { trs[i] = bcEpisode(C, mix(mix(seed, 1000 + b0 + i), 77), sk[i]); });
+            parallelFor(n, [&](int i) { trs[i] = bcEpisode(C, mix(mix(seed, 1000 + b0 + i), 77), sk[i], teams); });
             std::vector<Traj*> ptrs;
             for (auto& t : trs)
                 if (!t.d.empty()) ptrs.push_back(&t);
+            if (teams) {
+                for (const auto& t : trs)
+                    for (const auto& d : t.d)
+                        if (d.st == pn::ST_INTERACT && d.in >= pn::IN_HEAL) ++requestLabels[d.in - pn::IN_HEAL];
+            }
             for (auto v : sk) skipped += v;
             const UpdStats us = update(net, aC, aP, ptrs, hp, true);
             acc += us.acc * us.steps;
             loss += us.loss * us.steps;
             steps += us.steps;
         }
-        pn::saveP(out, net);
-        const EvalRes ev = evaluate(C, net, 1000, HELD_OUT);
+        if (!pn::saveP(out, net)) return 1;
+        if (teams) std::printf("метки просьб: лечение %d, усиление %d, видимость %d, добивание %d\n",
+                               requestLabels[0],requestLabels[1],requestLabels[2],requestLabels[3]);
+        const EvalRes ev = evaluate(C, net, 1000, HELD_OUT, teams);
         std::printf("копирование бота, проход %d/%d: решений %lld (непредставимых меток %lld), потеря %.3f, вероятность метки %.2f; против бота (жадно, отложенные бои): победы %.1f%%, раундов %.1f, решений %.1f, отказов %lld\n",
                     pass + 1, passes, steps, skipped, loss / std::max(1LL, steps), acc / std::max(1LL, steps), 100 * ev.win, ev.rounds, ev.steps, ev.illegal);
         std::string sk;
@@ -474,9 +524,11 @@ static int bcMain(int argc, char** argv) {
     return 0;
 }
 
-static int trainMain(int argc, char** argv) {
+static int trainMain(int argc, char** argv, bool teams = false) {
     if (argc < 6) return 1;
     const int iters = std::atoi(argv[2]), N = std::atoi(argv[3]);
+    if (iters < 1 || N < 1) return 1;
+    if (teams) std::puts("PPO 2×2: общая награда команды, отдельные траектории ведущих");
     const uint64_t seed = std::strtoull(argv[4], nullptr, 10);
     const std::string out = argv[5];
     PNet net;
@@ -545,7 +597,13 @@ static int trainMain(int argc, char** argv) {
             const uint64_t sd = mix(mix(seed, it), i);
             const int k = oppKind(sd, !pool.empty());
             const PNet* opp = k == 2 ? &net : (k == 1 ? &pool[mix(sd, 10) % pool.size()] : nullptr);
-            eps[i] = runEpisode(C, net, opp, sd, false, true, hp);
+            const PNet* partner = nullptr;
+            if (teams) {
+                const int kind = mix(sd, 18) % 3;
+                if (kind == 1) partner = &net;
+                if (kind == 2 && !pool.empty()) partner = &pool[mix(sd, 19) % pool.size()];
+            }
+            eps[i] = runEpisode(C, net, opp, sd, false, true, hp, teams, partner);
         });
         std::vector<Traj*> trs;
         WinSplit opp1;   // эта итерация, по соперникам
@@ -553,6 +611,7 @@ static int trainMain(int argc, char** argv) {
         long long illegal = 0;
         std::vector<std::string> strange;
         for (auto& e : eps) {
+            for (auto& tr : e.teamTraj) if (!tr.d.empty()) trs.push_back(&tr);
             if (!e.tr.d.empty()) trs.push_back(&e.tr);
             if (!e.tr2.d.empty()) trs.push_back(&e.tr2);
             rounds += e.rounds;
@@ -584,15 +643,21 @@ static int trainMain(int argc, char** argv) {
             pn::saveP(out + ".pool" + std::to_string(slot), net);
         }
         if (it % 50 == 0 || it == iters) {
-            const EvalRes ev = evaluate(C, net, 2000, HELD_OUT);
+            const EvalRes ev = evaluate(C, net, 2000, HELD_OUT, teams);
+            if (teams) std::printf("  применения сети по напарнику: %lld за %d боёв\n", ev.partnerCasts, ev.n);
             logStrange(out + ".strange.txt", it, ev.strange);
             {   // затяжка: 500 отложенных боёв сети против самой себя (жадно) — раунды и доля до предела
                 std::vector<Episode> se(500);
                 Hyper h0 = hp;
-                parallelFor(500, [&](int i) { se[i] = runEpisode(C, net, &net, mix(HELD_OUT ^ 0x5E1F, i), true, false, h0); });
+                parallelFor(500, [&](int i) { se[i] = runEpisode(C, net, &net, mix(HELD_OUT ^ 0x5E1F, i), true, false, h0, teams, &net); });
                 double rr = 0, cap = 0;
-                for (auto& e : se) rr += e.rounds, cap += e.rounds >= g_maxRounds;
-                std::printf("  проверка «сама с собой» (500 отложенных боёв, жадно): раундов %.1f, до предела %d раундов %.1f%%\n", rr / 500, g_maxRounds, 100 * cap / 500);
+                long long selfIllegal = 0;
+                for (auto& e : se) {
+                    rr += e.rounds;
+                    cap += e.rounds >= g_maxRounds;
+                    selfIllegal += e.illegal;
+                }
+                std::printf("  проверка «сама с собой» (500 отложенных боёв, жадно): раундов %.1f, до предела %d раундов %.1f%%, отказов %lld\n", rr / 500, g_maxRounds, 100 * cap / 500, selfIllegal);
             }
             std::printf("  проверка (отложенные бои, жадно, против бота ИНТ 10): победы %.1f%%, раундов %.1f, решений на бой %.1f, отказов %lld; ходов с перемещением %.1f%%, упоров в предел %lld, «конец хода» закрыт %lld раз\n",
                         100 * ev.win, ev.rounds, ev.steps, ev.illegal, 100.0 * ev.movedTurns / std::max(1LL, ev.turns), ev.capHits, ev.endBlocked);
@@ -704,12 +769,15 @@ static int fairMain(int argc, char** argv) {
     return 0;
 }
 
-static int evalMain(int argc, char** argv) {
+static int evalMain(int argc, char** argv, bool teams = false) {
     if (argc < 4) return 1;
     PNet net;
     if (!pn::loadP(argv[2], net, true)) return 1;
     loadCalibBld();   // DND_CALIB_BLD > 0 — часть боссов от сетей-Сборщиков (по умолчанию только генератор)
-    const EvalRes ev = evaluate(trainingPrices(), net, std::atoi(argv[3]), HELD_OUT);
+    if (std::atoi(argv[3]) < 1) return 1;
+    if (teams) std::puts("2×2: союзник и оба соперника — правило-боты");
+    const EvalRes ev = evaluate(trainingPrices(), net, std::atoi(argv[3]), HELD_OUT, teams);
+    if (teams) std::printf("применения сети по напарнику: %lld за %d боёв\n", ev.partnerCasts, ev.n);
     std::printf("сеть (ИНТ 16, жадно) против правила-бота (ИНТ 10), %d отложенных боёв: победы %.1f%% (±%.1f п.п.), раундов %.1f, решений на бой %.1f, отказов %lld, странных побед %zu\n",
                 ev.n, 100 * ev.win, 100 * 2 * std::sqrt(0.25 / ev.n), ev.rounds, ev.steps, ev.illegal, ev.strange.size());
     std::printf("  ход: ходов сети %lld, с перемещением %.1f%%, упёрлись в предел %d решений %lld (%.2f на бой), завершены движком %lld, решений с закрытым «концом хода» (пустой ход) %lld\n",

@@ -41,6 +41,7 @@ struct TurnState {
     int speed = 0, speed0 = 0;
     bool actionUsed = false, bonusUsed = false;
     bool lastWasAttack = false;   // последнее действие — Атака или способность (для всплеска действий)
+    bool requestSent = false;
     int swaps = 0, orders = 0;    // смен оружия и приказов за ход (их цена растёт со счётчиком)
     bool spent = false;           // за ход применены атака, заклинание или призыв (пустой ход сети запрещён; манёвры — Рывок,
                                   // Уклонение, Отход — и взаимодействия ход непустым не делают, решение владельца)
@@ -126,10 +127,10 @@ enum PrimKind {
     PR_HELP,        // Помощь (действие, v21): враг a рядом со мной — первая атака союзника по нему с преимуществом
     PR_READY,       // Подготовка (действие, v21): враг войдёт в досягаемость — удар оружием реакцией
     PR_ALT,         // высота полёта a (уровни по 5 фт): 5 фт движения за уровень; уход из досягаемости ближника — провоцирует
-    PR_STUDY,
+    PR_STUDY, PR_REQUEST,
     PR_N
 };
-const char* PRN[PR_N] = {"конец хода", "идти", "атака", "способность", "Рывок", "Уклонение", "Отход", "призыв", "смена оружия", "снять концентрацию", "всплеск", "приказ", "Помощь", "Подготовка", "высота", "Изучить иллюзию"};
+const char* PRN[PR_N] = {"конец хода", "идти", "атака", "способность", "Рывок", "Уклонение", "Отход", "призыв", "смена оружия", "снять концентрацию", "всплеск", "приказ", "Помощь", "Подготовка", "высота", "Изучить иллюзию", "Просьба напарнику"};
 struct Prim {
     int kind = PR_END, a = -1, b = -1, x = -1, y = -1;
 };
@@ -138,6 +139,89 @@ void recordMove(int idx, int x, int y, int budget) {
 }
 inline void recordPrim(int idx, Prim p) {
     if (g_rec && idx == g_recIdx) g_rec->push_back(p);
+}
+static bool presentForRequest(const Fighter& f) {
+    return f.hp > 0 && !f.fled && !f.banished;
+}
+static int supportSpell(const World& w, int recipient, int sender, RequestKind kind, const TurnState* turn = nullptr) {
+    const auto& me = w.f[recipient];
+    for (int k = 0; k < (int)me.b.abil.size(); ++k) {
+        const auto& s = me.b.abil[k];
+        if (providesSupport(s, w.f[sender], kind) && canTargetAlly(w, me, s, sender) &&
+            specResReady(me,k) && (!turn || canPay(me,*turn,specAbility(me.b,k).cost))) return k;
+    }
+    return -1;
+}
+static bool canFinishTarget(const World& w, const Fighter& ally, int target) {
+    const auto& enemy = w.f[target];
+    return enemy.hp < enemy.maxHp && !ally.disarmed && ally.b.wN > 0 &&
+           !(ally.cond[C_CHARM] && ally.charmSrc == target) &&
+           distFt(ally,enemy) <= atkDist(ally.b) && losF(w,ally,enemy) &&
+           enemy.hp <= evWeaponBase(w,ally,enemy);
+}
+static TeamRequest incomingRequest(const World& w, int recipient) {
+    if (recipient < 0 || recipient >= (int)w.requests.size()) return {};
+    const auto req = w.requests[recipient];
+    if (req.sender < 0 || !presentForRequest(w.f[req.sender]) || !presentForRequest(w.f[recipient])) return {};
+    if (attackRequest(req.kind)) {
+        if (req.target < 0 || !presentForRequest(w.f[req.target]) ||
+            !teamSees(w, w.f[recipient].team, w.f[req.target])) return {};
+        if (req.kind == RequestKind::Finish && !canFinishTarget(w,w.f[recipient],req.target)) return {};
+    } else if (supportSpell(w,recipient,req.sender,req.kind) < 0) return {};
+    return req;
+}
+// На границе хода потерянная цель окончательно снимает просьбу.
+static void expireTeamRequests(World& w, int finished = -1) {
+    for (int i = 0; i < (int)w.requests.size(); ++i) {
+        if (w.requests[i].kind != RequestKind::None &&
+            (i == finished || incomingRequest(w,i).kind == RequestKind::None)) w.requests[i] = {};
+    }
+}
+struct RequestOptions {
+    int recipient = -1;
+    std::array<int,5> target{{-1,-1,-1,-1,-1}};
+};
+static RequestOptions requestOptions(const World& w, int sender) {
+    RequestOptions options;
+    if (sender < 0 || sender >= (int)w.requests.size()) return options;
+    const Fighter& me = w.f[sender];
+    if (!presentForRequest(me) || !(w.requestTeams & (1u << me.team))) return options;
+    for (int i = 0; i < w.nLead; ++i)
+        if (i != sender && w.f[i].team == me.team && presentForRequest(w.f[i])) options.recipient = i;
+    const int recipient = options.recipient;
+    if (recipient < 0 || incomingRequest(w,recipient).kind != RequestKind::None) return options;
+    for (RequestKind kind : {RequestKind::Heal, RequestKind::Buff}) {
+        if ((kind != RequestKind::Heal || me.hp * 10LL < me.maxHp * 3LL) &&
+            supportSpell(w,recipient,sender,kind) >= 0) options.target[(int)kind] = sender;
+    }
+    const auto& previous = w.previousSight[me.team];
+    int& sight = options.target[(int)RequestKind::Sight];
+    int& finish = options.target[(int)RequestKind::Finish];
+    for (int i = 0; i < (int)w.f.size(); ++i) {
+        const auto& e = w.f[i];
+        if (e.team == me.team || !presentForRequest(e) || !teamSees(w,me.team,e)) continue;
+        if ((i >= (int)previous.size() || !previous[i]) && canSee(w,me,e) && losF(w,me,e)) sight = i;
+        if (canFinishTarget(w,w.f[recipient],i) && (finish < 0 || e.hp < w.f[finish].hp)) finish = i;
+    }
+    return options;
+}
+static bool deliverRequest(World& w, int sender, TurnState& ts, int kind) {
+    if (ts.requestSent || kind < 1 || kind > (int)RequestKind::Finish) return false;
+    const auto options = requestOptions(w,sender);
+    if (options.target[kind] < 0) return false;
+    w.requests[options.recipient] = {RequestKind(kind),sender,options.target[kind]};
+    ++w.requestStats.sent[kind];
+    ts.requestSent = true;
+    return true;
+}
+static void sendRuleRequest(World& w, int sender, TurnState& ts) {
+    if (sender >= (int)w.requests.size() || ts.requestSent || over(w)) return;
+    const auto options = requestOptions(w,sender);
+    for (auto k : {RequestKind::Heal,RequestKind::Finish,RequestKind::Sight,RequestKind::Buff}) {
+        if (options.target[(int)k] < 0) continue;
+        if (deliverRequest(w,sender,ts,(int)k)) recordPrim(sender,{PR_REQUEST,(int)k});
+        break;
+    }
 }
 // Начало хода (общее для бота и игрока): сбросы, регенерация, яд, урон по времени, ауры, оглушение, захват, бюджет движения.
 // false — ход уже закончился (боец пал, оглушён и т.п.)
@@ -299,6 +383,15 @@ bool forcedFlee(World& w, int idx, TurnState& ts) {
 // повтор записанного хода бота. true — примитив выполнен.
 bool applyPrim0(World& w, int idx, TurnState& ts, const Prim& p, bool check, std::string* msg);
 // исполнитель с подсчётом шагов хода (ts.steps — признак сети «сколько уже решено за ход»)
+static int nearestKnownEnemyOnMap(const World& w, const Fighter& me, int x, int y) {
+    int nearest = 1 << 30;
+    for (int i = 0; i < (int)w.f.size(); ++i) {
+        const auto& g = w.f[i];
+        if (g.hp > 0 && !g.fled && !g.banished && g.team != me.team && isKnown(w,me.team,i))
+            nearest = std::min(nearest,5 * std::max(std::abs(g.x-x),std::abs(g.y-y)));
+    }
+    return nearest;
+}
 bool applyPrim(World& w, int idx, TurnState& ts, const Prim& p, bool check, std::string* msg = nullptr) {
     const bool ok = applyPrim0(w, idx, ts, p, check, msg);
     if (ok) ts.steps++;
@@ -325,26 +418,18 @@ bool applyPrim0(World& w, int idx, TurnState& ts, const Prim& p, bool check, std
         case PR_MOVE: {
             if (check) {
                 if (p.x < 0 || p.y < 0 || p.x >= w.aw || p.y >= w.ah) return no("Туда нельзя: это за пределами арены.");
-                if (!w.vx && ((w.wall[p.y][p.x] && me.b.ctype != CT_GHOST) || w.pit[p.y][p.x])) return no("Клетка непроходима (стена или ущелье).");   // режим кубов: решает путь по кубам
+                if (!w.vx && !nodeOK1(w, me, p.x, p.y, 0) && !nodeOK1(w, me, p.x, p.y, 1)) return no("Клетка непроходима (стена или ущелье).");   // режим кубов: решает путь по кубам
                 if (ts.speed < 5) return no("Движения не осталось.");
                 // опутан, схвачен или парализован посреди хода (реакция, ловушка): бюджет хода уже выдан, но скорость — 0
                 if (speedOf(me) <= 0) return no("Вы не можете двигаться: опутаны, схвачены или парализованы.");
                 if (me.cond[C_FRIGHT] > 0) {   // испуганный не приближается добровольно
-                    int nowD = 1 << 30, newD = 1 << 30;
-                    for (size_t i = 0; i < w.f.size(); i++) {
-                        const Fighter& g = w.f[i];
-                        if (g.hp > 0 && g.team != me.team && isKnown(w, me.team, (int)i)) {   // только известные (туман войны)
-                            nowD = std::min(nowD, 5 * std::max(std::abs(g.x - me.x), std::abs(g.y - me.y)));   // по плану (как у сети):
-                            newD = std::min(newD, 5 * std::max(std::abs(g.x - p.x), std::abs(g.y - p.y)));     // ярус клетки ещё неизвестен
-                        }
-                    }
-                    if (newD < nowD) return no("Вы испуганы: приближаться к врагу нельзя.");
+                    if (nearestKnownEnemyOnMap(w,me,p.x,p.y) < nearestKnownEnemyOnMap(w,me,me.x,me.y)) return no("Вы испуганы: приближаться к врагу нельзя.");
                 }
                 // каждое решение что-то тратит: шаг, который никуда не ведёт (своя клетка, путь сразу упирается во врага
                 // или не хватает скорости на первую клетку), не тратит скорость — его нет
                 if (p.x == me.x && p.y == me.y && !(w.vx && g_vxTz >= 0 && g_vxTz != me.z)) return no("Вы уже стоите в этой клетке.");   // режим кубов: вверх-вниз в своей клетке — можно
                 std::vector<PStep> path;
-                pathTo(w, me, p.x, p.y, path);
+                pathTo(w, me, p.x, p.y, path, true);
                 const int budget = p.a >= 0 ? std::min(ts.speed, p.a) : ts.speed;
                 bool knownFoe = false;   // в известного врага не шагнуть; в невидимого — можно упереться (он раскроется, 5 фт)
                 for (size_t i = 0; !path.empty() && i < w.f.size(); i++) {
@@ -458,6 +543,8 @@ bool applyPrim0(World& w, int idx, TurnState& ts, const Prim& p, bool check, std
                     if (distFt(me, w.f[p.b]) > s.range) return no("Союзник дальше дальности способности.");
                     if (!losF(w, me, w.f[p.b])) return no("Союзник не виден: путь закрыт стеной.");
                 }
+                if (check && s.cmdAtk && (p.b >= 0 && p.b != idx ? !canTargetAlly(w,me,s,p.b) : pickAlly(w,me,s) < 0))
+                    return no("Нет союзника, готового атаковать реакцией.");
                 const bool form = s.formTmpl >= 0;
                 doSpec(w, me, p.a, p.b >= 0 ? p.b : idx);
                 if (form && me.inForm) {   // скорость облика: потраченное движение остаётся потраченным
@@ -611,6 +698,8 @@ bool applyPrim0(World& w, int idx, TurnState& ts, const Prim& p, bool check, std
             g_surge++;
             ts.actionUsed = false;
             return true;
+        case PR_REQUEST:
+            return deliverRequest(w,idx,ts,p.a) || no("просьба недоступна");
         case PR_ORDER:
             // простой приказ (одна цель всем приспешникам): бесплатно, раз за ход; дорогие приказы — после №18
             if (ts.orders >= 1) return no("Приказ уже отдан в этот ход.");

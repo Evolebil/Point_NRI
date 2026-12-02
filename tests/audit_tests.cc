@@ -110,7 +110,7 @@ long long priceOf(const Boss& b, const Coef& C, double budget) {
     for (int d = 0; d < DT_N; d++) {
         if ((b.resMask >> d) & 1) cp(P(AT_RESIST, 5.0 * g_share[d]) * suppMul(b, C, 4));
         if ((b.immMask >> d) & 1) cp(P(AT_IMMTYPE, 5.0 * g_share[d]) * suppMul(b, C, 4));
-        if ((b.vulnMask >> d) & 1) t -= (long long)std::ceil(P(AT_VULN, 5.0 * g_share[d]));
+        if (((b.vulnMask & ~permanentDamageImmunity(b)) >> d) & 1) t -= (long long)std::ceil(P(AT_VULN, 5.0 * g_share[d]));
     }
     if (b.resNM) cp(P(AT_RESNM, 5.0 * g_nmShare) * suppMul(b, C, 4));
     if (b.immNM) cp(P(AT_IMMNM, 5.0 * g_nmShare) * suppMul(b, C, 4));
@@ -140,6 +140,7 @@ long long priceOf(const Boss& b, const Coef& C, double budget) {
                  : r.what == E_NOCOVER ? P(AT_E_NOCOVER) : r.what == E_POWER ? P(AT_E_POWER) * r.n * hits : r.what == E_NOOA ? P(AT_E_NOOA)
                  : r.what == E_SKILLADV ? P(AT_E_SKILLADV) * (skCombat(std::clamp(r.n, 0, SK_N - 1)) ? 1.0 : 0.1) : r.what == E_DISATK ? -P(AT_E_DISATK)
                  : r.what == E_ACMINUS ? -P(AT_E_ACMINUS) * r.n : P(AT_E_ADVSAVE);
+        if (e < 0 && !drawbackReachable(r, b)) continue;
         e *= C[whenAtom(r.when)];
         if (r.allyR > 0 && e > 0) e *= 1 + C[AT_RULEAURA] * tierN(TR_AURARAD, r.allyR / 5.0);   // аура и на своих (v21)
         t += e >= 0 ? (long long)std::ceil(e) : -(long long)std::ceil(-e);
@@ -163,7 +164,9 @@ long long priceOf(const Boss& b, const Coef& C, double budget) {
     if (b.riposte) cp(P(AT_RIPOSTE));
     if (b.surge) cp(P(AT_SURGE, b.surge));
     for (int L = 1; L < 10; L++)
-        if (b.slots[L]) cp(C[AT_SLOT] * L * b.slots[L]);
+        if (b.slots[L])
+            t += std::max(1LL, (long long)std::ceil(C[AT_SLOT]))
+                 * L * b.slots[L];
     if (b.dv) cp(P(AT_DARKV, b.dv == 30 ? 1 : (b.dv == 60 ? 2 : 3)));
     if (b.truesight) cp(P(AT_TRUESIGHT, b.truesight <= 10 ? 1 : (b.truesight <= 30 ? 2 : (b.truesight <= 60 ? 3 : 4))));   // истинное зрение (v21)
     if (b.blindsight) cp(P(AT_BLINDS, b.blindsight == 10 ? 1 : (b.blindsight == 30 ? 2 : 3)));

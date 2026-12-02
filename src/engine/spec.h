@@ -155,6 +155,7 @@ const double MULT_FLOOR = 0.2;
 // действие, модификаторы оружия, КД, спасбросок ТЕЛ. Заполняет setPriceCtx (ниже, после Boss); без него — тело «по
 // умолчанию» (одна атака, модификаторы 0, КД 10 + единицы от бюджета).
 struct PriceCtx {
+    unsigned immuneDamage = 0;
     bool on = false;
     int acV = 0, ac = 10, att = 1, strMod = 0, dexMod = 0, conSave = 0;
 };
@@ -245,7 +246,7 @@ inline long long summonTmplPrice(const Spec& s, const Coef& C) {
 inline long long slotUnitPrice(const Coef& C) {
     return std::max(1LL, (long long)std::ceil(C[AT_SLOT]));
 }
-long long specPrice(const Spec& s, const Coef& C) {
+long long specPrice(const Spec& s, const Coef& C, unsigned immuneDamage = g_pc.immuneDamage) {
     // атака второй рукой: доля цены одной атаки оружием (кубики оружия скопированы в dmgN/dmgS) и стиль
     if (s.offhand) return std::max(1LL, (long long)std::ceil(C[AT_WPNDICE] * s.dmgN * (s.dmgS + 1) / 2.0 * C[AT_TWF] + (s.twfMod ? C[AT_TWFMOD] * scl(AT_TWFMOD) : 0.0)));
     double base = 0;
@@ -256,7 +257,7 @@ long long specPrice(const Spec& s, const Coef& C) {
     if (s.cond > 0) {
         // прон снимается на 1-м ходу цели, длительность не работает — не продаём её
         // без повторного спаса каждый раунд сверх первого стоит дороже (этап 5б): он держится наверняка
-        double durMult = (s.cond == C_PRONE || s.delivery == 2) ? 1.0 : (1 + (s.noRep ? C[AT_NOREP] : 0.25) * (s.condRounds - 1));
+        double durMult = (s.cond == C_PRONE) ? 1.0 : (1 + ((s.noRep || s.delivery == 2) ? C[AT_NOREP] : 0.25) * (s.condRounds - 1));   // «без броска» — без повторного спасброска (actions.h), как noRep
         base += C[AT_PRONE + s.cond - 1] * durMult * scl(AT_PRONE + s.cond - 1) * (s.breakOnDamage ? C[AT_BREAK_DAMAGE] : 1.0);
     }
     if (s.wallLen > 0) base += C[AT_WALL] * s.wallLen * s.wallRounds;
@@ -304,9 +305,13 @@ long long specPrice(const Spec& s, const Coef& C) {
     if (s.protect) base += C[AT_PROTECT] * scl(AT_PROTECT);   // реакция за союзника
     if (s.strike) base += C[AT_STRIKE] * scl(AT_STRIKE);
     if (s.killN > 0 || s.killB > 0) base += C[AT_KILLHEAL] * (s.killN * (s.killS + 1) / 2.0 + s.killB) / 3.5;
-    if (s.selfN > 0) base -= C[AT_SELFDMG] * s.selfN * (s.selfS + 1) / 2.0 / 3.5;   // урон себе возвращает очки
+    if (s.onHit && s.selfN > 0 && !(immuneDamage & (1u << s.dtype))) base -= C[AT_SELFDMG] * s.selfN * (s.selfS + 1) / 2.0 / 3.5;   // урон себе возвращает очки
     const double pm = s.pool ? C[AT_POOL] : 1.0;
-    const double price = (base * specMult(s,C) + dur * specMult(s,C,true)) * pm;
+    // «вместо одной атаки» без лимита применений бьёт столько раз за ход, сколько атак у босса (turn.h: atkLeft = wAtt-1):
+    // как и удары оружия, она стоит в hitsF раз больше. С лимитом/перезарядкой/запасом число применений за бой уже
+    // ограничено (скидка AT_ULIM). dur не множим: у него свой hitsF.
+    const double atkF = (s.inAttack && g_pc.on && s.uses >= UNL && !s.recharge && !s.pool) ? hitsF(C, g_pc.att) : 1.0;
+    const double price = (base * specMult(s,C) * atkF + dur * specMult(s,C,true)) * pm;
     const int levels = std::max(0, s.slotLvl - 1);
     // Круг выше первого даёт скидку хотя бы в одно целое очко, пока цена не достигнет минимума.
     const long long perLevel = std::max(1LL, (long long)std::ceil(price * .05));
@@ -613,6 +618,7 @@ inline std::string typeTrait(int id) {
 }
 
 struct Boss {
+    bool fittedArea = false;   // для отчёта сборщика: куплена уменьшенная или упрощённая область
     // состояние героя на входе в бой (кампания, задача Б-3): текущие ХП, потраченные ячейки и применения, истощение;
     // off — бой со свежим бойцом, как всегда
     struct StartState {

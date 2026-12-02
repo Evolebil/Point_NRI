@@ -50,7 +50,9 @@ static const int D_IN25 = D_IN24 + GBX + MAXE * FEX2 + WIN * WIN * NLX + MAXA * 
 // и пакетов 2–3 (8 ноября): о себе — копии, сфера, полёт на время, свет, подготовлено; о враге — копии, сфера, изгнан;
 // у способности — прыжок, отражения, сфера, изгнание, полёт, ходы подряд, увеличение, лечит своих
 static const int OFF_X26 = D_IN25, GB6 = 9, FE6 = 6, FA6 = 12;
-static const int D_IN = D_IN25 + GB6 + MAXE * FE6 + MAXA * FA6;
+static const int D_IN26 = D_IN25 + GB6 + MAXE * FE6 + MAXA * FA6;
+static const int D_IN27 = D_IN26 + 2 + MAXA;   // ХП и дистанция напарника, доступность цели для каждого слота
+static const int D_IN = D_IN27 + (int)RequestKind::Finish + MAXE;   // вид просьбы и маска известной цели
 static const int MAXC = 96, FC = 12;                // кандидатов-клеток и признаков на клетку
 static const int NSWAP = 3;
 static const int EMB = 128, HID = 128, KP = 32;     // эмбеддинг, память, скрытый слой указателей
@@ -58,13 +60,13 @@ static const int TURN_CAP = 24;                     // технический п
 // Ступени решения (шаг 4): тип → для «применить» категория (атака, заклинание, призыв, манёвр), затем способность;
 // для «взаимодействия» — что именно (смена оружия → какое, приказ, снять концентрацию, всплеск) → цель (клетка, существо)
 enum StType { ST_MOVE, ST_APPLY, ST_INTERACT, ST_END, ST_N };
-enum StInter { IN_SWAP, IN_ORDER, IN_DROPCONC, IN_SURGE, IN_ALTUP, IN_ALTDOWN, IN_N };   // выше/ниже на 10 фт — PN25
+enum StInter { IN_SWAP, IN_ORDER, IN_DROPCONC, IN_SURGE, IN_ALTUP, IN_ALTDOWN, IN_HEAL, IN_BUFF, IN_SIGHT, IN_FINISH, IN_N };   // выше/ниже на 10 фт — PN25
 static const int IN_N24 = 4;   // взаимодействий в PN22–PN24
 // «выше/ниже» доступно сети: у перенесённых старых весов (ещё не учились с этим действием) — нет, иначе само открытие
 // «взаимодействия» для летуна меняло бы её ходы; обучение включает снова
 inline bool g_altOn = true;
 const char* STN[ST_N] = {"идти", "применить", "взаимодействие", "конец хода"};
-const char* INN[IN_N] = {"смена оружия", "приказ", "снять концентрацию", "всплеск действий", "выше", "ниже"};
+const char* INN[IN_N] = {"смена оружия", "приказ", "снять концентрацию", "всплеск действий", "выше", "ниже", "нужно лечение", "усиль меня", "вижу врага", "добей цель"};
 // слоты способностей: оружие, способности сборки (MAXA), Рывок, Уклонение, Отход
 static const int AB_WEAPON = 0, AB_SPEC = 1, AB_DASH = 1 + MAXA, AB_DODGE = AB_DASH + 1, AB_DISENG = AB_DASH + 2, AB_HELP = AB_DASH + 3, AB_READY = AB_DASH + 4, NAB = AB_DASH + 5;   // Помощь и Подготовка (v21)
 
@@ -76,6 +78,8 @@ struct Cand {
     float f[FC] = {};
 };
 struct Obs {
+    int partner = -1;
+    bool partnerTgt[MAXA] = {};
     std::vector<float> x;                   // D_IN
     int enemy[MAXE] = {};                   // индекс бойца в слоте (−1 — пусто)
     float ef[MAXE][FEP] = {};               // признаки слотов врагов (старые FE + новые FEX — для указателя)
@@ -206,6 +210,15 @@ static void buildObs(World& w, int idx, const TurnState& ts, Obs& o) {
         if (w.f[i].hp > 0 && w.f[i].team != me.team && !w.f[i].fled && isKnown(w, me.team, (int)i)) en.push_back({distFt(me, w.f[i]), (int)i});
     std::sort(en.begin(), en.end());
     const Fighter* near = en.empty() ? nullptr : &w.f[en[0].second];
+    o.partner = -1;
+    for (int i = 0; i < w.nLead; ++i) {
+        const Fighter& ally = w.f[i];
+        if (i == idx || ally.team != me.team || ally.hp <= 0 || ally.fled || ally.banished) continue;
+        o.partner = i;
+        x[D_IN26] = (float)ally.hp / std::max(1, ally.maxHp);
+        x[D_IN26 + 1] = (float)distFt(me, ally) / 100;
+        break;
+    }
     // о себе и ходе
     put((double)me.hp / me.maxHp);
     put((double)me.temp / me.maxHp);
@@ -241,7 +254,7 @@ static void buildObs(World& w, int idx, const TurnState& ts, Obs& o) {
         put(alive / 5.0);
     }
     put(en.size() / (double)MAXE);
-    put(idx < 2);
+    put(idx < w.nLead);
     // ход (шаг 4): сколько решено, отдан ли приказ, сколько смен оружия, потрачено ли что-то (пустой ход запрещён)
     put(ts.steps / (double)TURN_CAP);
     put(ts.orders);
@@ -258,7 +271,7 @@ static void buildObs(World& w, int idx, const TurnState& ts, Obs& o) {
         if (o.enemy[j] < 0) continue;
         const Fighter& e = w.f[o.enemy[j]];
         f[0] = 1;
-        f[1] = o.enemy[j] < 2;
+        f[1] = o.enemy[j] < w.nLead;
         f[2] = (float)e.hp / e.maxHp;
         f[3] = (float)(std::log2((double)e.maxHp + 1) / 14.0);
         f[4] = e.b.ac / 30.0f;
@@ -281,10 +294,18 @@ static void buildObs(World& w, int idx, const TurnState& ts, Obs& o) {
         for (int k = 0; k < FEX; k++) x[D_OLD + j * FEX + k] = std::clamp(f[FE + k], -3.0f, 3.0f);
     }
     q = GB + MAXE * FE;
+    const TeamRequest req = incomingRequest(w,idx);
+    if (req.kind != RequestKind::None) {
+        x[D_IN27 + (int)req.kind - 1] = 1;
+        if (attackRequest(req.kind))
+            for (int j = 0; j < MAXE; ++j)
+                x[D_IN27 + (int)RequestKind::Finish + j] = o.enemy[j] == req.target;
+    }
     // способности
     for (int k = 0; k < MAXA; k++) {
         float* f = x + GB + MAXE * FE + k * FA;
         o.abilMask[k] = false;
+        o.partnerTgt[k] = false;
         o.spellCells[k].clear();
         for (int j = 0; j < MAXE; j++) o.spellTgt[k][j] = false;
         if (k >= (int)me.b.abil.size()) continue;
@@ -318,6 +339,9 @@ static void buildObs(World& w, int idx, const TurnState& ts, Obs& o) {
             g[C_N + 1] = s.dcB / 8.0f;
         }
         if (!f[1]) continue;
+        o.partnerTgt[k] = s.self && s.ally && !s.cmdAtk && !s.teleFt &&
+                          canTargetAlly(w, me, s, o.partner);
+        x[D_IN26 + 2 + k] = o.partnerTgt[k];
         bool any = false;
         if (s.self && s.teleFt > 0) {   // телепорт: свободные клетки в пределах прыжка
             std::vector<Cand> all;
@@ -337,7 +361,7 @@ static void buildObs(World& w, int idx, const TurnState& ts, Obs& o) {
             for (size_t i = 0; i < take; i++) o.spellCells[k].push_back(all[take <= 1 ? 0 : i * (n - 1) / (take - 1)]);
             any = !o.spellCells[k].empty();
         } else if (s.self)
-            any = true;
+            any = !s.cmdAtk || pickAlly(w,me,s) >= 0;
         else if (s.ground) {   // по клетке: центры на известных врагах и сдвинутые к себе (как у бота)
             for (auto& pe : en) {
                 const Fighter& e = w.f[pe.second];
@@ -501,18 +525,12 @@ static void buildObs(World& w, int idx, const TurnState& ts, Obs& o) {
         }
     }
     // кандидаты движения и маска примитивов
-    reachable(w, me, near, ts.speed, o.move);
-    if (me.cond[C_FRIGHT] > 0 && !en.empty()) {   // испуганный не приближается к врагу добровольно (как в applyPrim)
-        auto minD = [&](int cx, int cy) {
-            int d = 1 << 30;
-            for (auto& pe : en) d = std::min(d, 5 * std::max(std::abs(w.f[pe.second].x - cx), std::abs(w.f[pe.second].y - cy)));
-            return d;
-        };
-        const int now = minD(me.x, me.y);
-        std::vector<Cand> keep;
-        for (size_t i = 0; i < o.move.size(); i++)
-            if (i == 0 || minD(o.move[i].x, o.move[i].y) >= now) keep.push_back(o.move[i]);
-        o.move.swap(keep);
+    reachable(w, me, near, speedOf(me) > 0 ? ts.speed : 0, o.move);
+    if (me.cond[C_FRIGHT] > 0) {
+        const int now = nearestKnownEnemyOnMap(w,me,me.x,me.y);
+        o.move.erase(std::remove_if(o.move.begin(),o.move.end(),[&](const Cand& c) {
+            return nearestKnownEnemyOnMap(w,me,c.x,c.y) < now;
+        }),o.move.end());
     }
     for (int k = 0; k < PR_N; k++) o.typeMask[k] = false;
     o.typeMask[PR_END] = true;
@@ -525,14 +543,14 @@ static void buildObs(World& w, int idx, const TurnState& ts, Obs& o) {
     o.typeMask[PR_READY] = !ts.actionUsed && me.b.wN > 0 && !me.disarmed && !me.readied;
     o.typeMask[PR_DISENGAGE] = !me.disengaged && (!ts.actionUsed || (me.b.disengB && !ts.bonusUsed));
     int alive = 0;
-    for (size_t i = 2; i < w.f.size(); i++) alive += w.f[i].hp > 0 && w.f[i].team == me.team;
+    for (size_t i = w.nLead; i < w.f.size(); i++) alive += w.f[i].hp > 0 && w.f[i].team == me.team;
     o.typeMask[PR_SUMMON] = false;   // призыв — способность: сеть применяет её как «способность k» (ступени — шаг 4)
     for (int k = 0; k < NSWAP; k++) o.swapMask[k] = k < (int)me.b.alt.size();
     // смена оружия: 1-я бесплатно, 2-я бонусным действием, 3-я действием (как в applyPrim)
     o.typeMask[PR_SWAP] = !me.b.alt.empty() && (ts.swaps == 0 || (ts.swaps == 1 && !ts.bonusUsed) || (ts.swaps == 2 && !ts.actionUsed));
     o.typeMask[PR_DROPCONC] = me.concSpec >= 0;
     o.typeMask[PR_SURGE] = me.surgeLeft > 0 && ts.actionUsed && ts.lastWasAttack;
-    o.typeMask[PR_ORDER] = idx < 2 && alive > 0 && !en.empty() && ts.orders == 0;   // простой приказ — раз за ход
+    o.typeMask[PR_ORDER] = idx < w.nLead && alive > 0 && !en.empty() && ts.orders == 0;   // простой приказ — раз за ход
     // ступени: способности по слотам и их категории, категории, взаимодействия, тип
     o.abMask[AB_WEAPON] = o.typeMask[PR_ATTACK];
     o.abCat[AB_WEAPON] = CAT_ATTACK;
@@ -556,6 +574,11 @@ static void buildObs(World& w, int idx, const TurnState& ts, Obs& o) {
     // высота полёта (PN25): шаг сети — 10 фт (2 уровня по 5 фт, как при обучении), 10 фт движения, в пределах потолка
     o.inMask[IN_ALTUP] = g_altOn && me.b.fly && canStayAloft(me) && speedOf(me) > 0 && ts.speed >= 10 && me.alt + 2 <= maxAltAt(w, me, me.x, me.y, me.up);
     o.inMask[IN_ALTDOWN] = g_altOn && me.alt > 0 && ts.speed >= 10;
+    const RequestOptions options = w.learnedRequests && !ts.requestSent ? requestOptions(w,idx) : RequestOptions{};
+    for (int kind = 1; kind <= (int)RequestKind::Finish; ++kind) {
+        o.inMask[IN_HEAL + kind - 1] = options.target[kind] >= 0;
+        o.typeMask[PR_REQUEST] |= options.target[kind] >= 0;
+    }
     o.stMask[ST_MOVE] = o.typeMask[PR_MOVE];
     o.stMask[ST_APPLY] = o.catMask[CAT_ATTACK] || o.catMask[CAT_SPELL] || o.catMask[CAT_SUMMON] || o.catMask[CAT_MANEUVER];
     o.stMask[ST_INTERACT] = false;
@@ -580,6 +603,7 @@ enum PtrKind { PT_NONE, PT_ENEMY, PT_CELL };
 template <class T>
 struct PNetT {
     int D = D_IN, E = EMB, H = HID, NA = NFIX;
+    bool nativeSender = true;
     GruNet<T> core;
     std::vector<T> ptr;
     size_t oU[3] = {}, oW[3] = {}, ob[3] = {}, ov[3] = {};   // по видам указателя (1 враг, 2 клетка)
@@ -648,7 +672,10 @@ struct PNetT {
     }
 };
 typedef PNetT<float> PNet;
-static const int P_MAGIC = 0x504E3236;     // «PN26»: признаки пакета атомов 1 (5 ноября)
+static const int P_MAGIC = 0x504E3239;     // PN29: четыре взаимодействия отправителя
+static const int P_MAGIC28 = 0x504E3238;     // PN28: просьбы напарника
+static const int P_MAGIC27 = 0x504E3237;     // PN27: поддержка напарника
+static const int P_MAGIC26 = 0x504E3236;     // «PN26»: признаки пакета атомов 1 (5 ноября)
 static const int P_MAGIC25 = 0x504E3235;   // «PN25»: признаки механик «всё оставшееся» и команд, «выше/ниже» (v21) — переносится
 static const int P_MAGIC24 = 0x504E3234;   // «PN24»: Помощь и Подготовка в слотах способностей — переносится
 static const int P_MAGIC23 = 0x504E3233;   // «PN23»: этап 5б, признаки состояний — переносится
@@ -682,8 +709,19 @@ static bool loadP0(const std::string& fn, PNet& n, bool warn) {
     f.read((char*)hd, sizeof hd);
     PNet probe;
     probe.init(1);
-    if (f && hd[0] == P_MAGIC25 && hd[1] == D_IN25 && hd[2] == EMB && hd[3] == HID && hd[4] == NFIX) {
-        // PN25 -> PN26: вход длиннее (новые признаки в конце, с нулевыми весами), остальное устроено так же
+    auto copyLegacyOutputs = [](const PNet& old, PNet& dst) {
+        const auto& o = old.core;
+        auto& c = dst.core;
+        std::copy(o.p.begin()+o.obe,o.p.begin()+o.oWo,c.p.begin()+c.obe);
+        for (int row = 0; row < old.NA; ++row) {
+            const int nr = row < OF_IN + IN_HEAL ? row : row + 4;
+            std::copy_n(o.p.begin()+o.oWo+row*HID,HID,c.p.begin()+c.oWo+nr*HID);
+            c.p[c.obo+nr] = o.p[o.obo+row];
+        }
+        std::copy(o.p.begin()+o.oWv,o.p.end(),c.p.begin()+c.oWv);
+    };
+    if (f && ((hd[0] == P_MAGIC28 && hd[1] == D_IN) || (hd[0] == P_MAGIC25 && hd[1] == D_IN25) || (hd[0] == P_MAGIC26 && hd[1] == D_IN26) || (hd[0] == P_MAGIC27 && hd[1] == D_IN27)) && hd[2] == EMB && hd[3] == HID && hd[4] == NFIX - 4) {
+        // Новые входы добавлялись в конец, четыре выхода просьб стоят перед выбором оружия.
         PNetT<float> old;
         old.D = hd[1];
         old.NA = hd[4];
@@ -693,19 +731,20 @@ static bool loadP0(const std::string& fn, PNet& n, bool warn) {
         f.read((char*)old.ptr.data(), old.ptr.size() * sizeof(float));
         if (!f) return false;
         n = probe;
+        n.nativeSender = false;
         for (auto& v : n.core.p) v = 0;
         const GruNet<float>&o = old.core;
         GruNet<float>& c = n.core;
         for (int i = 0; i < EMB; i++) std::copy(o.p.begin() + o.oWe + (size_t)i * old.D, o.p.begin() + o.oWe + (size_t)(i + 1) * old.D, c.p.begin() + c.oWe + (size_t)i * D_IN);
-        std::copy(o.p.begin() + o.obe, o.p.end(), c.p.begin() + c.obe);
+        copyLegacyOutputs(old,n);
         n.ptr = old.ptr;
-        if (warn) std::fprintf(stderr, "сеть-боец %s: веса PN25 перенесены в PN26 (признаки пакета атомов 1 — с нулевыми весами)\n", fn.c_str());
+        if (warn) std::fprintf(stderr, "сеть-боец %s: старые веса перенесены в PN29, четыре новых выхода инициализированы нулями\n", fn.c_str());
         return true;
     }
     // PN26 пакета атомов 1 (до пакетов 2–3, 8 ноября): в блоке PN26 было 4 общих признака, 3 на врага, 4 на способность;
     // пакеты 2–3 дописали свои в конец каждого блока — старые столбцы встают на свои места, новые с нулевыми весами
     const int G1 = 4, E1 = 3, A1 = 4, D_IN26A = D_IN25 + G1 + MAXE * E1 + MAXA * A1;
-    if (f && hd[0] == P_MAGIC && hd[1] == D_IN26A && hd[2] == EMB && hd[3] == HID && hd[4] == NFIX) {
+    if (f && hd[0] == P_MAGIC26 && hd[1] == D_IN26A && hd[2] == EMB && hd[3] == HID && hd[4] == NFIX - 4) {
         PNetT<float> old;
         old.D = hd[1];
         old.NA = hd[4];
@@ -715,6 +754,7 @@ static bool loadP0(const std::string& fn, PNet& n, bool warn) {
         f.read((char*)old.ptr.data(), old.ptr.size() * sizeof(float));
         if (!f) return false;
         n = probe;
+        n.nativeSender = false;
         for (auto& v : n.core.p) v = 0;
         auto col = [&](int i) {   // столбец старого входа -> столбец нового
             if (i < D_IN25) return i;
@@ -729,9 +769,9 @@ static bool loadP0(const std::string& fn, PNet& n, bool warn) {
         GruNet<float>& c = n.core;
         for (int r = 0; r < EMB; r++)
             for (int i = 0; i < old.D; i++) c.p[c.oWe + (size_t)r * D_IN + col(i)] = o.p[o.oWe + (size_t)r * old.D + i];
-        std::copy(o.p.begin() + o.obe, o.p.end(), c.p.begin() + c.obe);
+        copyLegacyOutputs(old,n);
         n.ptr = old.ptr;
-        if (warn) std::fprintf(stderr, "сеть-боец %s: веса PN26 пакета 1 перенесены в нынешний PN26 (признаки пакетов 2–3 — с нулевыми весами)\n", fn.c_str());
+        if (warn) std::fprintf(stderr, "сеть-боец %s: веса PN26 пакета 1 перенесены в нынешний PN29 (признаки пакетов 2–3 — с нулевыми весами)\n", fn.c_str());
         return true;
     }
     if (f && (hd[0] == P_MAGIC22 || hd[0] == P_MAGIC23 || hd[0] == P_MAGIC24) && hd[2] == EMB && hd[3] == HID && hd[1] <= D_IN && hd[4] <= NFIX) {
@@ -748,6 +788,7 @@ static bool loadP0(const std::string& fn, PNet& n, bool warn) {
         f.read((char*)old.ptr.data(), old.ptr.size() * sizeof(float));
         if (!f) return false;
         n = probe;
+        n.nativeSender = false;
         for (auto& v : n.core.p) v = 0;
         for (auto& v : n.ptr) v = 0;
         const GruNet<float>&o = old.core;
@@ -775,7 +816,7 @@ static bool loadP0(const std::string& fn, PNet& n, bool warn) {
             std::copy(old.ptr.begin() + old.ov[k], old.ptr.begin() + old.ov[k] + KP, n.ptr.begin() + n.ov[k]);
         }
         g_altOn = false;
-        if (warn) std::fprintf(stderr, "сеть-боец %s: веса %s перенесены в PN26 (новые признаки — с нулевыми весами, новые действия закрыты до обучения)\n", fn.c_str(), hd[0] == P_MAGIC22 ? "PN22" : (hd[0] == P_MAGIC23 ? "PN23" : "PN24"));
+        if (warn) std::fprintf(stderr, "сеть-боец %s: веса %s перенесены в PN29 (новые признаки — с нулевыми весами, новые действия закрыты до обучения)\n", fn.c_str(), hd[0] == P_MAGIC22 ? "PN22" : (hd[0] == P_MAGIC23 ? "PN23" : "PN24"));
         return true;
     }
     if (!f || hd[0] != P_MAGIC || hd[1] != D_IN || hd[2] != EMB || hd[3] != HID || hd[4] != NFIX || hd[5] != (int)probe.ptr.size()) {
@@ -873,6 +914,7 @@ static T decisionLogp(const PNetT<T>& N, const Decision& d, const T* h, const T*
 // ---------------------------------------------------------------------------------------------------------------------
 struct Side {
     bool active = false;
+    double fallback = 0;
     const PNet* net = nullptr;          // своя сеть стороны (соперник из пула); нет — общая
     std::vector<float> h;
     bool record = false;                // писать решения (обучение)
@@ -886,7 +928,9 @@ struct Ctx {
     bool greedy = true;
     Rng rng;
     Side side[2];
+    std::vector<Side> seats;   // контроллер и память каждого ведущего в командном обучении
     double fallback[2] = {0, 0};        // шанс, что боец в этот ход играет обычным ботом (ИНТ 12–15)
+    long long partnerCasts = 0;
     long long steps = 0, illegal = 0;   // шагов и отказов исполнителя (должно быть 0: маски не пускают недопустимое)
     // метрики хода (шаг 4): ходов сети, из них с перемещением, упёрлись в предел решений, завершены движком (легален
     // только «конец хода»), решений, где «конец хода» был закрыт запретом пустого хода
@@ -911,6 +955,16 @@ inline double roundPenAt(const Ctx* c, int round) { return c->roundPen * std::ld
 static thread_local bool g_netVerbose = false;
 // потенциал позиции (для награды): доля своих ХП минус доля ХП главного врага
 inline double hpFrac(const Fighter& f) { return (double)std::max(0, f.hp) / f.maxHp; }
+inline double leadHpShare(const World& w, int team) {
+    double hp = 0, maximum = 0;
+    for (int i = 0; i < w.nLead; ++i) {
+        const auto& f = w.f[i];
+        if (f.team != team) continue;
+        maximum += f.maxHp;
+        if (!f.fled) hp += std::max(0, f.hp);
+    }
+    return maximum ? hp / maximum : 0;
+}
 inline double potential(const World& w, int team) {
     const Fighter& me = w.f[team];
     const Fighter& e = w.f[1 - team];
@@ -965,6 +1019,24 @@ static void fillEnemies(Decision& d, const Obs& o, const bool* mask) {
         d.pmask[j] = mask[j];
     }
 }
+// Для себя и напарника используем тот же указатель на бойца и те же
+// позиции признаков цели, что для других способностей.
+static void fillSupportTargets(Decision& d, const World& w, int idx, int partner) {
+    d.ptrKind = PT_ENEMY;
+    d.nc = 2;
+    d.pmask.assign(2, 1);
+    d.feats.assign(2 * FEP, 0.f);
+    for (int j = 0; j < 2; ++j) {
+        const Fighter& target = w.f[j ? partner : idx];
+        float* f = d.feats.data() + j * FEP;
+        f[0] = f[1] = f[6] = f[7] = 1;
+        f[2] = (float)target.hp / std::max(1, target.maxHp);
+        f[3] = (float)(std::log2((double)target.maxHp + 1) / 14.0);
+        f[4] = target.b.ac / 30.f;
+        f[5] = distFt(w.f[idx], target) / 100.f;
+        for (int k = 1; k < C_N; ++k) f[FE + k - 1] = target.cond[k] > 0;
+    }
+}
 // «Почему» для реплея (шаг 4): на ступени — выбранное, его вероятность и два следующих варианта с вероятностями
 static thread_local std::string g_stages;
 static std::string topJson(const char* stage, const float* z, const bool* m, int n, int c, const std::function<std::string(int)>& lab) {
@@ -1016,7 +1088,7 @@ static Prim decide(const PNet& N, World& w, int idx, const TurnState& ts, const 
     d.st = std::max(0, pick(lg + OF_TYPE, o.stMask, ST_N, greedy, rng));
     stage("тип", lg + OF_TYPE, o.stMask, ST_N, d.st, [](int j) { return std::string(STN[j]); });
     // указатель: cells — координаты кандидатов-клеток (для подписи в реплее)
-    auto choosePtr = [&](const std::vector<Cand>* cells) {
+    auto choosePtr = [&](const std::vector<Cand>* cells, bool support = false) {
         float pr[KP];
         N.pre(d.ptrKind, h, pr);
         std::vector<float> sc(d.nc);
@@ -1025,7 +1097,7 @@ static Prim decide(const PNet& N, World& w, int idx, const TurnState& ts, const 
         if (d.c >= 0)
             stage(d.ptrKind == PT_CELL ? "клетка" : "цель", sc.data(), (const bool*)d.pmask.data(), d.nc, d.c, [&](int j) {
                 if (cells) return "(" + std::to_string((*cells)[j].x) + "," + std::to_string((*cells)[j].y) + ")";
-                return std::string("боец ") + std::to_string(o.enemy[j]);
+                return std::string("боец ") + std::to_string(support ? (j ? o.partner : idx) : o.enemy[j]);
             });
         return d.c;
     };
@@ -1085,6 +1157,10 @@ static Prim decide(const PNet& N, World& w, int idx, const TurnState& ts, const 
                 if (choosePtr(&o.spellCells[k]) < 0) return Prim{};
                 p.x = o.spellCells[k][d.c].x;
                 p.y = o.spellCells[k][d.c].y;
+            } else if (o.partnerTgt[k]) {
+                fillSupportTargets(d, w, idx, o.partner);
+                if (choosePtr(nullptr, true) < 0) return Prim{};
+                p.b = d.c ? o.partner : idx;
             } else if (!s.self) {
                 fillEnemies(d, o, o.spellTgt[k]);
                 if (choosePtr(nullptr) < 0) return Prim{};
@@ -1103,6 +1179,9 @@ static Prim decide(const PNet& N, World& w, int idx, const TurnState& ts, const 
         stage("оружие", lg + OF_SW, o.swapMask, NSWAP, d.sw, [](int j) { return "запасное " + std::to_string(j + 1); });
         p.kind = PR_SWAP;
         p.a = d.sw;
+    } else if (d.in >= IN_HEAL) {
+        p.kind = PR_REQUEST;
+        p.a = d.in - IN_HEAL + 1;
     } else if (d.in == IN_ORDER) {
         bool all[MAXE];
         for (int j = 0; j < MAXE; j++) all[j] = o.enemy[j] >= 0;
@@ -1159,6 +1238,12 @@ static bool labelOf(const World& w, int idx, Obs& o, const Prim* p, Decision& d,
             if (!o.spellCells[k].empty() || (sp.ground && !sp.self) || (sp.self && sp.teleFt > 0)) {
                 d.c = cellOf(o.spellCells[k], p->x, p->y);
                 fillCells(d, o.spellCells[k], false);
+            } else if (sp.self && sp.ally && !sp.cmdAtk) {
+                if (p->b >= 0 && p->b != idx && (!o.partnerTgt[k] || p->b != o.partner)) return false;
+                if (o.partnerTgt[k]) {
+                    fillSupportTargets(d, w, idx, o.partner);
+                    d.c = p->b == o.partner ? 1 : 0;
+                }
             } else if (!sp.self) {
                 d.c = slotOf(p->b);
                 if (d.c < 0 || !o.spellTgt[k][d.c]) return false;
@@ -1172,7 +1257,7 @@ static bool labelOf(const World& w, int idx, Obs& o, const Prim* p, Decision& d,
         return true;
     }
     d.st = ST_INTERACT;
-    d.in = kind == PR_SWAP ? IN_SWAP : kind == PR_ORDER ? IN_ORDER : kind == PR_DROPCONC ? IN_DROPCONC : kind == PR_SURGE ? IN_SURGE
+    d.in = kind == PR_REQUEST && p->a >= 1 && p->a <= (int)RequestKind::Finish ? IN_HEAL + p->a - 1 : kind == PR_SWAP ? IN_SWAP : kind == PR_ORDER ? IN_ORDER : kind == PR_DROPCONC ? IN_DROPCONC : kind == PR_SURGE ? IN_SURGE
          : kind == PR_ALT ? (p->a > me.alt ? IN_ALTUP : IN_ALTDOWN) : -1;   // бот меняет высоту и на несколько уровней — метка «на шаг»
     if (d.in < 0 || !d.stMask[ST_INTERACT] || !d.inMask[d.in]) return false;
     if (kind == PR_SWAP) {
@@ -1191,13 +1276,15 @@ static bool labelOf(const World& w, int idx, Obs& o, const Prim* p, Decision& d,
 static void netTurnP(World& w, int idx) {
     Ctx* c = g_pctx;
     Fighter& me = w.f[idx];
-    if (!c || !c->side[me.team].active || (c->fallback[me.team] > 0 && me.ai.unit() < c->fallback[me.team])) {
+    if (!c || idx >= w.nLead || me.team < 0 || me.team >= 2 ||
+        (!c->seats.empty() && idx >= (int)c->seats.size())) {
         takeTurn(w, idx);
         return;
     }
-    Side& sd = c->side[me.team];
+    Side& sd = c->seats.empty() ? c->side[me.team] : c->seats[idx];
     const PNet* np = sd.net ? sd.net : c->net;
-    if (!np || idx >= 2) {   // приспешниками пока управляет бот (ТЗ, №18 — этап 6)
+    const double fallback = c->seats.empty() ? c->fallback[me.team] : sd.fallback;
+    if (!np || !sd.active || (fallback > 0 && me.ai.unit() < fallback)) {
         takeTurn(w, idx);
         return;
     }
@@ -1229,13 +1316,15 @@ static void netTurnP(World& w, int idx) {
         Decision d;
         const Prim p = decide(N, w, idx, ts, o, sd.h.data(), lg.data(), c->greedy, c->rng, d);
         if (sd.record) {   // награда прошлого решения: потенциальная разность γΦ(s') − Φ(s) и штраф за время
-            const double phi = potential(w, me.team);
+            const double own = c->seats.empty() ? hpFrac(me) : leadHpShare(w, me.team);
+            const double foe = c->seats.empty() ? hpFrac(w.f[1 - me.team]) : leadHpShare(w, 1 - me.team);
+            const double phi = own - foe;
             if (sd.hasPrev && !sd.traj.empty())
-                sd.traj.back().reward += (float)(c->gamma * phi - sd.prevPhi + c->tradeD * (sd.prevFoe - hpFrac(w.f[1 - me.team])) - c->tradeT * (sd.prevOwn - hpFrac(me)) - c->timePen -
+                sd.traj.back().reward += (float)(c->gamma * phi - sd.prevPhi + c->tradeD * (sd.prevFoe - foe) - c->tradeT * (sd.prevOwn - own) - c->timePen -
                                                  (stepN == 0 ? roundPenAt(c, g_curRound) : 0.0));
             sd.prevPhi = phi;
-            sd.prevOwn = hpFrac(me);
-            sd.prevFoe = hpFrac(w.f[1 - me.team]);
+            sd.prevOwn = own;
+            sd.prevFoe = foe;
             sd.hasPrev = true;
             d.x = o.x;
             d.value = v;
@@ -1265,6 +1354,7 @@ static void netTurnP(World& w, int idx) {
             ended = true;
             break;
         }
+        if (p.kind == PR_SPELL && o.partner >= 0 && p.b == o.partner && o.partnerTgt[p.a]) ++c->partnerCasts;
         moved |= p.kind == PR_MOVE;
         if (g_netVerbose && g_human.emit && !over(w)) g_human.emit(g_curRound, idx, 0);   // кадр после каждого шага сети
     }
@@ -1273,6 +1363,7 @@ static void netTurnP(World& w, int idx) {
         c->capHits++;
         tripwire("ход сети: предел решений за ход", TURN_CAP, stepN);
     }
+    if (!w.learnedRequests) sendRuleRequest(w,idx,ts);
     endOfTurn(me);
 }
 
@@ -1301,16 +1392,21 @@ inline bool anyFighterNet() { return pn::primNet() != nullptr; }
 struct AutoNet {
     pn::Ctx pctx;
     bool on = false;
-    AutoNet(const Boss& A, const Boss& B) {
+    template<class Roster>
+    AutoNet(const Roster& roster, bool pair) {
         const pn::PNet* pnet = pn::primNet();
         if (!pnet || pn::g_pctx) return;   // нет сети или бой ведёт обучение со своим контекстом
-        const Boss* bs[2] = {&A, &B};
-        for (int i = 0; i < 2; i++) {
-            const int in = bs[i]->stats[INT];
+        if (pair && g_voxMode) return;
+        if (pair && pnet->nativeSender) pctx.seats.resize(roster.size());
+        const int count = pctx.seats.empty() ? std::min(2,(int)roster.size()) : (int)roster.size();
+        for (int i = 0; i < count; i++) {
+            const int in = roster[i].b->stats[INT];
             const bool forced = (g_forceNetMask >> i) & 1;
-            if (in < 12 && !forced) continue;
-            pctx.side[i].active = true;
-            pctx.fallback[i] = (in <= 15 && !forced) ? 0.25 : 0.0;
+            if (!forced && (in < 12 || (pair && g_human.multi))) continue;
+            auto& seat = pctx.seats.empty() ? pctx.side[i] : pctx.seats[i];
+            seat.active = true;
+            seat.fallback = (in <= 15 && !forced) ? 0.25 : 0.0;
+            if (pctx.seats.empty()) pctx.fallback[i] = seat.fallback;
             on = true;
         }
         if (!on) return;

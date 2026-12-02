@@ -318,12 +318,27 @@ int possessionBonus(World& w, Fighter& host) {
     return 0;
 }
 // Атака оружием; nAtt == −1 — целое действие «Атака»: все удары основным оружием и (пакет атомов 1) оружием мультиатаки
+static bool attackRequest(RequestKind kind) {
+    return kind == RequestKind::Sight || kind == RequestKind::Finish;
+}
+static void answerTeamRequest(World& w, int idx) {
+    ++w.requestStats.answered[(int)w.requests[idx].kind];
+    w.requests[idx] = {};
+}
+static void consumeAttackRequest(World& w, const Fighter& me, int target) {
+    if (w.requests.empty() || !me.inTurn) return;
+    const int idx = (int)(&me - w.f.data());
+    if (idx >= (int)w.requests.size()) return;
+    auto& request = w.requests[idx];
+    if (attackRequest(request.kind) && request.target == target) answerTeamRequest(w,idx);
+}
 void doWeapon(World& w, Fighter& me, int tIdx, int nAtt, int man, bool offhand, bool twfMod) {
     doWeaponMain(w, me, tIdx, nAtt, man, offhand, twfMod);
     if (nAtt == -1 && man < 0 && !offhand && !me.b.alt.empty()) altMultiAttacks(w, me, tIdx);
 }
 void doWeaponMain(World& w, Fighter& me, int tIdx, int nAtt, int man, bool offhand, bool twfMod) {
     if (me.b.wN <= 0 || me.disarmed) return;   // безоружный (или обезоруженный) атаки оружием не делает (v21)
+    consumeAttackRequest(w, me, tIdx);
     useAttack(w, me, tIdx, true);
     if (!offhand) me.wAtkTurn = true;
     g_act.type = wpAtkRange(me.b, distFt(me, w.f[tIdx])) > 5 ? "attack-ranged" : "attack-melee";
@@ -393,19 +408,25 @@ void doWeaponMain(World& w, Fighter& me, int tIdx, int nAtt, int man, bool offha
 // «Защита») или удар оружием по атакующему (как «Страж»). 1 — помеха, 0 — нет, −1 — атакующий пал
 int allyReact(World& w, Fighter& a, Fighter& d) {
     bool protDis = false;
-    for (size_t gi = 0; gi < w.f.size() && !protDis; gi++) {
+    for (size_t gi = 0; gi < w.f.size(); gi++) {
         Fighter& g = w.f[gi];
         if (&g == &d || &g == &a || g.hp <= 0 || g.team != d.team || !canReact(g)) continue;
         for (size_t k = 0; k < g.b.abil.size(); k++) {
             const Spec& s = g.b.abil[k];
             if (s.react != 5 || !specResReady(g, (int)k) || distFt(g, d) > std::max(5, s.range)) continue;
-            if (s.strike && (g.b.wN <= 0 || g.disarmed || distFt(g, a) > atkDist(g.b))) continue;
+            const bool protect = s.protect && !protDis && losF(w,g,d);
+            const bool strike = s.strike && g.b.wN > 0 && !g.disarmed && distFt(g,a) <= atkDist(g.b) && losF(w,g,a);
+            if (!protect && !strike) continue;
             spendReaction(g);
             paySpec(w, g, (int)k, false);
             evPush("{\"k\":\"react\",\"who\":" + std::to_string(gi) + ",\"abil\":" + std::to_string(k) + ",\"trig\":5}");
             g_reactUsed++;
-            if (s.protect) protDis = true;
-            if (s.strike) {
+            if (gi < 2) {   // paySpec отмечает всю способность, здесь известны исполненные компоненты
+                if (s.protect && !protect) --g_castAtom[gi][AT_PROTECT];
+                if (s.strike && !strike) --g_castAtom[gi][AT_STRIKE];
+            }
+            if (protect) protDis = true;
+            if (strike) {
                 const ActInfo saved = g_act;
                 doWeapon(w, g, (int)(&a - &w.f[0]), 1);
                 g_act = saved;
@@ -836,24 +857,29 @@ void shapeBack(Fighter& f) {
 // ботом), если подходит; иначе: лечение — тому, кому больше не хватает хитов (по доле), временные хиты — у кого их нет и
 // хитов меньше, баффы — тому, у кого этого баффа нет (себе — в первую очередь); приказ атаковать — союзнику, который
 // достаёт врага оружием и может ответить реакцией. −1 — некому
+inline bool canTargetAlly(const World& w, const Fighter& me, const Spec& s, int i) {
+    if (i < 0 || i >= (int)w.f.size()) return false;
+    const Fighter& g = w.f[i];
+    if (g.hp <= 0 || g.team != me.team || g.fled || g.banished) return false;
+    if (&g != &me && (distFt(me, g) > s.range || !losF(w, me, g))) return false;
+    if (!s.cmdAtk) return true;
+    return &g != &me && g.b.wN > 0 && !g.disarmed && canReact(g) &&
+           nearestEnemyInRange(w, g, atkDist(g.b)) >= 0;
+}
+static bool providesSupport(const Spec& s, const Fighter& ally, RequestKind kind) {
+    if (!s.self || !s.ally || s.cmdAtk || s.teleFt || s.react) return false;
+    if (kind == RequestKind::Heal) return (s.healN || s.healB) && ally.hp < ally.maxHp;
+    return kind == RequestKind::Buff && ((s.buffN && !ally.buffRounds) ||
+        (s.acB && !ally.acBuffRounds) || (s.sbAmt && !ally.sbRounds) ||
+        (s.invisN && !ally.invisRounds) || (s.tempN && !ally.temp));
+}
 int pickAlly(const World& w, const Fighter& me, const Spec& s, int pref = -1) {
     const int myIdx = (int)(&me - &w.f[0]);
-    auto ok = [&](int i) {
-        if (i < 0 || i >= (int)w.f.size()) return false;
-        const Fighter& g = w.f[i];
-        if (g.hp <= 0 || g.team != me.team || g.fled || g.banished) return false;
-        if (i != myIdx && (distFt(me, g) > s.range || !losF(w, me, g))) return false;
-        if (s.cmdAtk) {
-            if (i == myIdx || g.b.wN <= 0 || g.disarmed || !canReact(g)) return false;
-            return nearestEnemyInRange(w, g, atkDist(g.b)) >= 0;
-        }
-        return true;
-    };
-    if (ok(pref)) return pref;
+    if (canTargetAlly(w, me, s, pref)) return pref;
     int best = -1;
     double bv = -1e18;
     for (int i = 0; i < (int)w.f.size(); i++) {
-        if (!ok(i)) continue;
+        if (!canTargetAlly(w, me, s, i)) continue;
         const Fighter& g = w.f[i];
         double v;
         if (s.cmdAtk)
@@ -879,6 +905,7 @@ void doSpec(World& w, Fighter& me, int si, int tIdx, int gx = -1, int gy = -1) {
     const Spec s = castAtSlot(me, me.b.abil[si]);
     g_act.abil = si;
     g_curAbil = si;
+    if (!s.self && !s.ground && tIdx >= 0) consumeAttackRequest(w, me, tIdx);
     // приём «при попадании» — действие Атака оружием с приёмом (плата — при попадании); вторая рука — одна атака оружием
     if (s.onHit) {
         doWeapon(w, me, tIdx, -1, si);
@@ -952,6 +979,13 @@ void doSpec(World& w, Fighter& me, int si, int tIdx, int gx = -1, int gy = -1) {
         // союзники (v21): эффекты «на себя» у способности «на союзника» — тому, кого выбрали (или себе)
         const int ti = s.ally ? pickAlly(w, me, s, tIdx) : -1;
         Fighter& tg = ti >= 0 ? w.f[ti] : me;
+        if (!w.requests.empty() && me.inTurn) {
+            const int idx = (int)(&me - w.f.data());
+            if (idx < (int)w.requests.size()) {
+                auto& req = w.requests[idx];
+                if (ti == req.sender && providesSupport(s, tg, req.kind)) answerTeamRequest(w,idx);
+            }
+        }
         if (s.cleanse) {
             tg.cond[s.cleanse] = tg.condConc[s.cleanse] = tg.cgrit[s.cleanse] = 0;
             tg.breakOnDamage &= ~(1u << s.cleanse);

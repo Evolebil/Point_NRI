@@ -7,6 +7,7 @@
 //   ./net_fighter pconv <из.bin> <в.bin>                         — сохранить веса старого формата в нынешнем (перенос признаков)
 //   ./net_fighter pbc <боёв> <проходов> <зерно> <веса.bin> [старт] — копирование бота
 //   ./net_fighter ptrain <итераций> <боёв> <зерно> <веса.bin> [старт] — PPO, продолжает с <веса>.state
+//   ./net_fighter ptrain2 ... / peval2 ... — те же аргументы, бой 2×2; для обучения отдельный выходной файл
 //   ./net_fighter peval <веса.bin> <боёв>                        — сеть против бота на отложенных боях
 //   ./net_fighter preplay <веса.bin> <бюджет> <зерно> <файл.html> — бой сети в просмотрщик: шаги сети, её туман войны
 //   ./net_fighter pfair <веса.bin> <пар>                         — честная проверка: та же пара боссов, сеть за каждого из двух, ИНТ 16 у обоих
@@ -27,11 +28,13 @@ int main(int argc, char** argv) {
         std::printf("веса записаны в нынешнем формате: %s\n", argv[3]);
         return 0;
     }
-    if (cmd == "pbc") return pt::bcMain(argc, argv);
+    if (cmd == "pbc" || cmd == "pbc2") return pt::bcMain(argc, argv, cmd == "pbc2");
+    if (cmd == "ptrain2") return pt::trainMain(argc, argv, true);
+    if (cmd == "peval2") return pt::evalMain(argc, argv, true);
     if (cmd == "ptrain") return pt::trainMain(argc, argv);
     if (cmd == "peval") return pt::evalMain(argc, argv);
     if (cmd == "preplay") return pt::replayMain(argc, argv);
     if (cmd == "pfair") return pt::fairMain(argc, argv);
-    std::fprintf(stderr, "использование: net_fighter pinit|psmoke|check|pconv|pbc|ptrain|peval|preplay|pfair (см. шапку файла)\n");
+    std::fprintf(stderr, "использование: net_fighter pinit|psmoke|check|pconv|pbc|pbc2|ptrain|ptrain2|peval|peval2|preplay|pfair (см. шапку файла)\n");
     return 1;
 }

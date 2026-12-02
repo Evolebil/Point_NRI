@@ -302,17 +302,19 @@ bool enemyAdjacent(const World& w, const Fighter& me) {
 // Видит ли viewer цель t: слепое зрение видит всё в радиусе, ослеплённый и «скрытый» не видны, цель в тьме видна лишь с
 // тёмным зрением достаточной дальности
 inline bool litAt(const World& w, const Fighter& t);   // свет (ниже)
+inline bool inSenseRadius(const Fighter& v, int d) {
+    return (v.b.blindsight > 0 && d <= v.b.blindsight) ||
+           (!v.cond[C_BLIND] && v.b.truesight > 0 && d <= v.b.truesight);
+}
 bool canSee(const World& w, const Fighter& v, const Fighter& t) {
     if (t.banished > 0) return false;   // изгнан — вне боя
     int d = distFt(v, t);
-    if (v.b.blindsight >= d) return true;
-    const bool ts = v.b.truesight >= d && !v.cond[C_BLIND];   // истинное зрение (v21): невидимых и сквозь тьму
-    if (v.cond[C_BLIND] || t.hidden || (t.invisRounds > 0 && !ts)) return false;
-    if (w.dark[t.y][t.x] && v.b.dv < d && !ts) return false;
-    if (w.vx && v.b.dv < d && !ts && vxNoSky(w, t) && !litAt(w, t)) return false;   // режим кубов: под крышей и под землёй темно
-    if (fogLine(w, v.x, v.y, zF(w, v), t.x, t.y, zF(w, t))) return false;   // дым или туман между ними (или вокруг одного)
-    // ночь (пакет атомов 2, свет): без тёмного зрения неосвещённое видно не дальше 30 фт
-    if (!w.day && d > 30 && v.b.dv < d && !ts && !litAt(w, t)) return false;
+    if (inSenseRadius(v, d)) return true;
+    if (v.cond[C_BLIND] || t.hidden || t.invisRounds > 0) return false;
+    if (w.dark[t.y][t.x] && v.b.dv < d) return false;
+    if (w.vx && v.b.dv < d && vxNoSky(w, t) && !litAt(w, t)) return false;
+    if (fogLine(w, v.x, v.y, zF(w, v), t.x, t.y, zF(w, t))) return false;
+    if (!w.day && d > 30 && v.b.dv < d && !litAt(w, t)) return false;
     return true;
 }
 // цель освещена: в радиусе своего или чужого света (пассив «свет вокруг себя» или способность на время)
@@ -343,8 +345,7 @@ inline bool canStudy(const World& w, const Fighter& v, const Illusion& im) {
 thread_local int g_curRound = 0;   // номер текущего раунда (туман войны, восприятие МДР, наблюдение сети)
 // ---- Туман войны (v21, №12): сторона видит врага, если его видит хоть один её боец (canSee и нет стены между ними).
 // Бот, сеть и игрок знают только видимых врагов и тех, кого видели в прошлом раунде на той же клетке (атаковать «угаданную
-// клетку» можно, с помехой). Атака или способность выдают позицию. Если сторона 5 раундов не знает ни одного врага, она их
-// слышит (технический предохранитель от бесконечного боя вслепую).
+// клетку» можно, с помехой). Атака или способность выдают позицию. Слух сообщает только область поиска.
 bool teamSees(const World& w, int team, const Fighter& t) {
     for (auto& g : w.f)
         if (g.hp > 0 && g.team == team && !g.fled && !g.banished && (&g == &t || (canSee(w, g, t) && losF(w, g, t)))) return true;
@@ -358,7 +359,6 @@ inline std::array<int, 3>& knownOf(World& w, int team, int i) {
 void revealTo(World& w, int team, int i) {
     if (team < 0 || team >= MAXT || i < 0 || i >= (int)w.f.size()) return;
     knownOf(w, team, i) = {w.f[i].x, w.f[i].y, g_curRound};
-    w.knownRound[team] = g_curRound;
 }
 void updateKnown(World& w, int team) {
     for (size_t i = 0; i < w.f.size(); i++)
@@ -371,6 +371,21 @@ bool isKnown(const World& w, int team, int i) {
     if (i >= (int)w.known[team].size()) return false;
     const auto& k = w.known[team][i];
     return k[2] >= 0 && k[0] == e.x && k[1] == e.y && k[2] >= g_curRound - 1;
+}
+// Границы слышимой области в клетках. У края область сдвигается внутрь арены.
+struct HeardArea { int left, top, right, bottom; };
+HeardArea soundArea(const World& w, const Fighter& listener, const Fighter& enemy) {
+    const int radius = 1 + distFt(listener, enemy) / 40;
+    const int side = 2 * radius + 1;
+    const int width = std::min(side, w.aw), height = std::min(side, w.ah);
+    const int x = std::min(enemy.x / side * side, w.aw - width);
+    const int y = std::min(enemy.y / side * side, w.ah - height);
+    return {x, y, x + width - 1, y + height - 1};
+}
+bool audibleEnemy(const World& w, const Fighter& listener, int i) {
+    const Fighter& e = w.f[i];
+    return e.team != listener.team && e.hp > 0 && !e.fled && !e.banished &&
+           !isKnown(w, listener.team, i);
 }
 // на солнце: день, клетка не во тьме и не под навесом (стоящий на настиле — под небом); в кубах — небо над головой
 inline bool inSun(const World& w, const Fighter& f) { return w.day && !w.dark[f.y][f.x] && (f.up || !w.deck[f.y][f.x]) && !vxNoSky(w, f); }

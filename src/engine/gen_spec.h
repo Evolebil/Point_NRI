@@ -511,8 +511,14 @@ inline int calcAC(const Boss& b) {   // без доспеха (пакет ато
     return 10 + b.acV + dexAC(b) + (b.shield ? 2 : 0) + ua;
 }
 // контекст цены по готовому телу (см. PriceCtx); PcGuard ставит его на время расчёта и возвращает прежний
+// Пока защита действует, полное поглощение урона исключает и событие его получения.
+inline unsigned permanentDamageImmunity(const Boss& b) {
+    return (b.suppTgt & 4) && (b.suppMask & ~b.immMask) ? 0u : b.immMask;
+}
+
 inline void setPriceCtx(const Boss& b) {
     g_pc.on = true;
+    g_pc.immuneDamage = permanentDamageImmunity(b);
     g_pc.acV = b.acV;
     g_pc.ac = calcAC(b);
     g_pc.att = b.wN > 0 ? std::max(1, b.wAtt) : 1;
@@ -613,6 +619,19 @@ double suppMul(const Boss& b, const Coef& C, int tgt) {
         if ((b.suppMask >> t) & 1) q += g_share[t];
     return 1.0 - C[AT_SUPP] * std::min(1.0, 5.0 * q);
 }
+inline bool drawbackReachable(const Rule& r, const Boss& b) {
+    switch (r.when) {
+        case W_SHIELD: return b.shield;
+        case W_UNARMORED: return !b.armor;
+        case W_NOSHIELD: return !b.armor && !b.shield;
+        case W_HEAVY: return b.wN > 0 && b.wHeavy;
+        case W_TWOWEAP: return b.wN > 0 && hasOffhand(b);
+        case W_SELFCOND: return !(b.immCond & (1u << r.warg));
+        case W_OWNCONC: return std::any_of(b.abil.begin(), b.abil.end(), [](const Spec& s) { return s.conc; });
+        default: return true;
+    }
+}
+
 // цена правила «когда → что»: цена эффекта × доля времени условия; «атаки по мне с преимуществом» возвращает очки
 long long rulePrice(const Rule& r, const Boss& b, const Coef& C) {
     auto P = [&](int a, double m = 1.0) { return C[a] * m * scl(a); };
@@ -638,6 +657,7 @@ long long rulePrice(const Rule& r, const Boss& b, const Coef& C) {
         case E_DISATK: e = -P(AT_E_DISATK); break;          // недостаток: очки возвращаются
         case E_ACMINUS: e = -P(AT_E_ACMINUS) * r.n; break;
     }
+    if (e < 0 && !drawbackReachable(r, b)) return 0;
     e *= C[whenAtom(r.when)];
     if (r.allyR > 0 && e > 0) e *= 1 + C[AT_RULEAURA] * tierN(TR_AURARAD, r.allyR / 5.0);   // аура: и на союзников рядом (возврат за недостаток аура не растит)
     return e >= 0 ? (long long)std::ceil(e) : -(long long)std::ceil(-e);
@@ -671,6 +691,11 @@ std::string describeRule(const Rule& r) {
 }
 // цена «событие → эффект»: цена эффекта × доля пользы события; применений за бой меньше — дешевле (как у способностей)
 long long trigPrice(const Trig& t, const Boss& b, const Coef& C) {
+    // Нейтрализованный иммунитетом недостаток не возвращает очки.
+    // Сочетание остаётся разрешённым.
+    if (t.what == X_SELFCOND && t.cond > 0 && t.cond < C_N &&
+        (b.immCond & (1u << t.cond))) return 0;
+    if (t.what == X_SELFCOND && t.on == T_DMGTYPE && (permanentDamageImmunity(b) & (1u << t.arg))) return 0;
     auto P = [&](int a, double m = 1.0) { return C[a] * m * scl(a); };
     const double dice = (t.n * (t.s + 1) / 2.0 + t.b) / 3.5;
     double e = 0;

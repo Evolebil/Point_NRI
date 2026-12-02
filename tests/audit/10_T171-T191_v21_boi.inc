@@ -90,6 +90,45 @@
         humanTurn(w, 0);
         g_human = HumanCtx{};
         const bool noEnemy = req.find("\"enemies\":[]") != std::string::npos;
+        const auto hearing = parseJson(req)["heard"];
+        const HeardArea near = soundArea(w, w.f[0], w.f[1]);
+        const bool contains = near.left <= 21 && near.right >= 21 && near.top <= 10 && near.bottom >= 10;
+        w.f[1].x = 28;
+        const HeardArea far = soundArea(w, w.f[0], w.f[1]);
+        const bool coarse = far.right - far.left > near.right - near.left && near.right > near.left;
+        w.f[1].x = 21;
+        w.wall[12][15] = false;   // проход в стороне от линии обзора
+        w.f[0].b.speed = 10;
+        const bool unseenBeforeSearch = !isKnown(w, 0, 1);
+        takeTurn(w, 0);
+        const bool searched = unseenBeforeSearch && g_act.type == "search" && w.f[0].x > 10;
+        w.f[0].x = 10;
+        w.f[0].y = 10;
+        w.f[0].b.blindsight = 60;
+        const bool solid = !teamSees(w, 0, w.f[1]);
+        w.wall[10][15] = false;
+        w.f[1].invisRounds = 1;
+        w.f[0].cond[C_BLIND] = 1;
+        w.f[0].b.blindsight = 55;
+        const bool atEdge = teamSees(w, 0, w.f[1]);
+        w.f[0].b.blindsight = 50;
+        const bool outside = !teamSees(w, 0, w.f[1]);
+        w.f[0].b.blindsight = 0;
+        w.f[0].b.truesight = 55;
+        const bool blinded = !teamSees(w, 0, w.f[1]);
+        w.f[0].cond[C_BLIND] = 0;
+        w.dark[10][21] = true;
+        const bool trueEdge = teamSees(w, 0, w.f[1]);
+        w.f[0].b.truesight = 50;
+        const bool trueOutside = !teamSees(w, 0, w.f[1]);
+        T("T173b", "слух за стеной сообщает только область, которая растёт с расстоянием",
+          noEnemy && hearing.size() == 1 && hearing[0].size() == 4 && hearing[0][0].num(-1) == near.left &&
+          hearing[0][1].num(-1) == near.top && hearing[0][2].num(-1) == near.right && hearing[0][3].num(-1) == near.bottom && contains && coarse && searched,
+          fmt("областей %d, содержит цель %d, размер растёт %d, бот ищет %d", (int)hearing.size(), contains, coarse, searched));
+        T("T173c", "слепое и истинное зрение до границы радиуса; стена закрывает обзор",
+          solid && atEdge && outside && blinded && trueEdge && trueOutside,
+          fmt("стена %d, слепое на границе/за ней %d/%d, ослепление %d, истинное %d/%d",
+              solid, atEdge, outside, blinded, trueEdge, trueOutside));
         g_curRound = 0;
         T("T173", "§v21 №12: туман войны — враг за стеной неизвестен; атака выдаёт позицию; ушёл — снова неизвестен; игроку не показан",
           unknown && revealed && lost && noEnemy, fmt("неизвестен %d, выдал себя %d, ушёл %d, запрос игрока без врагов %d", unknown, revealed, lost, noEnemy));
@@ -306,7 +345,7 @@
         T("T175", "§v21 №5: новая сеть видит окно карты 15×15 и клетки-кандидаты; со случайными весами 60 боёв без единого недопустимого примитива",
           pn::D_OLD == pn::GB + pn::MAXE * pn::FE + MAXA * pn::FA + pn::WIN * pn::WIN * pn::NL && pn::D_IN24 == pn::D_OLD + pn::MAXE * pn::FEX + MAXA * pn::FAX &&
               pn::D_IN25 == pn::D_IN24 + pn::GBX + pn::MAXE * pn::FEX2 + pn::WIN * pn::WIN * pn::NLX + MAXA * pn::FAX2 &&
-              pn::D_IN == pn::D_IN25 + pn::GB6 + pn::MAXE * pn::FE6 + MAXA * pn::FA6 && steps > 0 && illegal == 0,   // PN26 (пакеты атомов 1–3)
+              pn::D_IN26 == pn::D_IN25 + pn::GB6 + pn::MAXE * pn::FE6 + MAXA * pn::FA6 && pn::D_IN27 == pn::D_IN26 + 2 + MAXA && pn::D_IN == pn::D_IN27 + 4 + pn::MAXE && steps > 0 && illegal == 0,   // PN26 (пакеты атомов 1–3)
           fmt("вход %d, решений %lld, отказов %lld", pn::D_IN, steps, illegal));
     }
     // T183: шаг 4 — пустой ход сети запрещён: в начале хода, когда можно идти или применить, «конец хода» закрыт; после
@@ -865,10 +904,30 @@
             doSpec(w, w.f[0], 1, -1);
         }
         const bool command = w.f[1].hp < h0 && w.f[2].reactionUsed;
+        TurnState fresh;
+        pn::Obs commandObs;
+        pn::buildObs(w,0,fresh,commandObs);
+        const int charges = w.f[0].uses[1];
+        const bool unavailable = !commandObs.abilMask[1] &&
+            !applyPrim(w,0,fresh,{PR_SPELL,1,2},true) && !fresh.actionUsed && w.f[0].uses[1] == charges;
+        w.f[2].reactionUsed = false;
+        pn::buildObs(w,0,fresh,commandObs);
+        const bool available = commandObs.abilMask[1];
         // реакция за союзника: враг бьёт союзника рядом со мной — помеха, моя реакция потрачена
         w.f[0].reactionUsed = false;
         attackRoll(w, w.f[1], w.f[2], 0, 5, crit);
         const bool guard = w.f[0].reactionUsed;
+        w.f[0].reactionUsed = false;
+        w.f[0].disarmed = true;
+        w.f[0].b.abil[2].strike = true;
+        const auto strikes = g_castAtom[0][AT_STRIKE];
+        const bool mixed = allyReact(w,w.f[1],w.f[2]) == 1 && w.f[0].reactionUsed &&
+                           g_castAtom[0][AT_STRIKE] == strikes;
+        w.f[0].reactionUsed = false;
+        w.f[0].disarmed = false;
+        w.f[0].b.abil[2].protect = false;
+        allyReact(w,w.f[1],w.f[2]);
+        const bool struck = w.f[0].reactionUsed && g_castAtom[0][AT_STRIKE] == strikes + 1;
         // Подготовка: враг входит в досягаемость — удар реакцией
         World v;
         std::memset(v.wall, 0, sizeof v.wall);
@@ -885,6 +944,6 @@
         const bool ready = v.f[0].reactionUsed && !v.f[0].readied && v.f[1].hp < vh;
         g_curW = nullptr;
         T("T191", "§v21 союзники: лечение союзнику, аура на своих, Помощь на одну атаку, приказ атаковать, реакция за союзника, Подготовка",
-          heal && auraOk && help && command && guard && ready,
+          heal && auraOk && help && command && unavailable && available && guard && mixed && struck && ready,
           fmt("лечение %d, аура %d, Помощь %d (преимущество %d, потом %d), приказ %d, защита союзника %d, Подготовка %d", heal, auraOk, help, a1, a2, command, guard, ready));
     }

@@ -14,6 +14,10 @@ function renderTurn(){
     <span class="act-lbl ${q.actionFree ? 'free' : ''}"><span class="dot ${q.actionFree ? 'free' : ''}"></span>действие</span><span class="act-lbl ${q.bonusFree ? 'free b' : ''}"><span class="dot ${q.bonusFree ? 'free b' : ''}"></span>малое</span><span class="act-lbl"><span class="dot ${q.reactionFree ? 'free' : ''}"></span>реакция</span>${slotsLine(q.slots)}
     <button class="primary endb" data-c="end" title="Клавиша E или Enter">Завершить ход</button><button class="danger" data-leave="1">${G.room ? 'Выйти' : 'Сдаться'}</button></div>`;
   roundBar(q);
+  if (q.heard && q.heard.length) {
+    const areas = q.heard.map(([x, y, right, bottom]) => `(${Number(x)}, ${Number(y)})–(${Number(right)}, ${Number(bottom)})`);
+    h += `<div class="small">Слышен противник · клетки ${areas.join(', ')}</div>`;
+  }
   h += `<div class="acts">`;   // что сделал соперник — в журнале боя (список «Пока вы ждали» убран по просьбе владельца 2026-11-16)
   h += `<button data-m="move" class="sp ${G.mode === 'move' ? 'sel' : ''}" title="Клавиша M; клик по клетке — идти, по врагу в досягаемости — удар"><span>Идти</span><small>клик по полю</small></button>`;
   const wTag = !q.weapon.armed ? 'безоружны' : (q.weapon.atkLeft > 0 ? `ещё атак: ${q.weapon.atkLeft} (можно идти и сменить цель)` : `${q.weapon.attacks > 1 ? q.weapon.attacks + ' атаки по одной' : '1 атака'}, ${ftToText(q.weapon.range)}`);
@@ -337,6 +341,22 @@ function pathStroke(pts, cells, left){
   ctx.strokeStyle = '#7dffb0'; ctx.lineWidth = 3.5; ctx.beginPath(); pts.slice(0, cut + 1).forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); ctx.stroke();
   if (cut < cells.length){ ctx.strokeStyle = 'rgba(230,230,240,.8)'; ctx.setLineDash([6, 6]); ctx.beginPath(); pts.slice(cut).forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); ctx.stroke(); ctx.setLineDash([]); }
   const e = pts[cut]; ctx.fillStyle = '#7dffb0'; ctx.strokeStyle = 'rgba(0,0,0,.7)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(e.x, e.y, 6, 0, 7); ctx.fill(); ctx.stroke();   // где окажется в конце хода
+  ctx.restore();
+}
+// Звук виден поверх непрозрачной маски тумана во время текущего хода.
+function drawHeardAreas(){
+  const q = G.req;
+  if (!q || !q.heard || G.busy || G.over || curIdx !== FR.length - 1) return;
+  const cell = cam.cell;
+  ctx.save();
+  ctx.fillStyle = 'rgba(247,179,75,.19)';
+  ctx.strokeStyle = '#efb65f';
+  ctx.setLineDash([4, 4]);
+  for (const [x, y, right, bottom] of q.heard) {
+    const width = (right - x + 1) * cell, height = (bottom - y + 1) * cell;
+    ctx.fillRect(PX(x), PY(y), width, height);
+    ctx.strokeRect(PX(x), PY(y), width, height);
+  }
   ctx.restore();
 }
 function overlayDraw(now){

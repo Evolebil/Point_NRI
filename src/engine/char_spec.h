@@ -179,6 +179,7 @@ static bool specFromJson(const Json& j, Spec& s, std::string& err) {
         return true;
     }
     if (s.react && s.bonus) { err = "реакция не бывает бонусным действием"; return false; }
+    if (s.inAttack && s.slotLvl > 0) { err = "«вместо одной атаки» не сочетается с ячейкой заклинания (ячейка — действие)"; return false; }
     if (!s.more.empty() && s.dmgN <= 0) { err = "доп. урон другого типа добавляется к основному урону способности"; return false; }
     for (size_t k = 0; k < s.more.size(); k++) {
         const Spec::Dmg& d = s.more[k];
@@ -558,6 +559,12 @@ static bool buildCharacter(const Json& j, const Coef& C, Boss& b, long long& bud
             long long mbud = 0;
             std::string e2;
             if (!buildCharacter(fm["body"], C, mb, mbud, e2)) { err = at + "облик: " + e2; return false; }
+            // Шаблоны оплачиваются в абсолютной шкале генератора.
+            mb.cost += STAT_BASE;
+            if (mb.cost <= 0) {
+                err = at + "стоимость облика должна быть положительной";
+                return false;
+            }
             s.formTmpl = (int)b.tmpl.size();
             s.sumCost = mb.cost;
             b.tmpl.push_back(mb);
@@ -574,6 +581,12 @@ static bool buildCharacter(const Json& j, const Coef& C, Boss& b, long long& bud
             long long mbud = 0;
             std::string e2;
             if (!buildCharacter(mj, C, mb, mbud, e2)) { err = at + "приспешник " + std::to_string(g + 1) + ": " + e2; return false; }
+            // Та же шкала стоимости, что у Сборщика.
+            mb.cost += STAT_BASE;
+            if (mb.cost <= 0) {
+                err = at + "стоимость приспешника должна быть положительной";
+                return false;
+            }
             const int n = gs[g]["n"].num(1);
             if (!inRange(n, 1, 20, "копий приспешника", err)) { err = at + err; return false; }
             if (g == 0) {

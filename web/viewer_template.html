@@ -964,6 +964,7 @@ function render(now){
       ctx.restore();
     }
   }
+  if (typeof drawHeardAreas === 'function') drawHeardAreas();
   }
   } catch (e) { if (!render.err){ render.err = 1; console.error('ошибка рисования', e); } }
   if (playing && tt >= 1 && now >= holdUntil){

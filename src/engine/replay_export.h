@@ -158,7 +158,7 @@ static std::vector<BuyItem> bossItems(const Boss& b, const Coef& C, double budge
     for (int d = 0; d < DT_N; d++) {
         if ((b.resMask >> d) & 1) cp("passive", std::string("Резист: ") + DTN[d], "урон вдвое меньше", P(AT_RESIST, 5.0 * g_share[d]) * suppMul(b, C, 4));
         if ((b.immMask >> d) & 1) cp("passive", std::string("Иммунитет: ") + DTN[d], "урон не проходит", P(AT_IMMTYPE, 5.0 * g_share[d]) * suppMul(b, C, 4));
-        if ((b.vulnMask >> d) & 1) add("passive", std::string("Уязвимость: ") + DTN[d], "урон вдвое больше, очки возвращаются", -(long long)std::ceil(P(AT_VULN, 5.0 * g_share[d])));
+        if (((b.vulnMask & ~permanentDamageImmunity(b)) >> d) & 1) add("passive", std::string("Уязвимость: ") + DTN[d], "урон вдвое больше, очки возвращаются", -(long long)std::ceil(P(AT_VULN, 5.0 * g_share[d])));
     }
     if (b.resNM) cp("passive", "Резист к немагическому физическому", "обычное оружие бьёт вдвое слабее", P(AT_RESNM, 5.0 * g_nmShare) * suppMul(b, C, 4));
     if (b.immNM) cp("passive", "Иммунитет к немагическому физическому", "обычное оружие не берёт", P(AT_IMMNM, 5.0 * g_nmShare) * suppMul(b, C, 4));

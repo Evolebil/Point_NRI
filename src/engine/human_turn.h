@@ -50,19 +50,19 @@ static std::string visMask(const World& w, int team, const Fighter* observer = n
     if (!w.vx) voxFromWorld(surface, w);
     const VoxWorld& volume = w.vx ? *w.vx : surface;
     for (auto& v : w.f) {
-        if ((observer && &v != observer) || v.hp <= 0 || v.team != team || v.fled) continue;
+        if ((observer && &v != observer) || v.hp <= 0 || v.team != team || v.fled || v.banished) continue;
         for (int y = 0; y < w.ah; y++)
             for (int x = 0; x < w.aw; x++) {
                 const int k = y * w.aw + x;
                 if (bits[k >> 3] >> (k & 7) & 1) continue;
-                const int d = distFC(w, v, x, y);
                 const int targetZ = w.vx && v.z < VZ0+w.height[v.y][v.x] ? v.z : VZ0 + w.height[y][x];
+                const int d = distFP(v.x, v.y, zF(w, v), fpN(v), x, y, targetZ - VZ0, 1);
                 const bool clear = !illusionLine(w,v,x,y,targetZ-VZ0+.8) && vxRay(volume, v.x+.5, v.y+.5, VZ0+zF(w,v)+vxEyeH(v,fpN(v)), x+.5,y+.5,targetZ+.8,
                                          [](unsigned char m){ return MAT[m].seeThru ? 0 : 100; }) < 100;
-                bool ok = clear && v.b.blindsight >= d;
+                bool ok = clear && inSenseRadius(v, d);
                 if (!ok && clear && !v.cond[C_BLIND])
-                    ok = (!w.dark[y][x] || v.b.dv >= d || v.b.truesight >= d) && !fogLine(w, v.x, v.y, zF(w, v), x, y, zAt(w, x, y)) &&
-                         (w.day || d <= 30 || v.b.dv >= d || v.b.truesight >= d || litCell(w, x, y));
+                    ok = (!w.dark[y][x] || v.b.dv >= d) && !fogLine(w, v.x, v.y, zF(w, v), x, y, zAt(w, x, y)) &&
+                         (w.day || d <= 30 || v.b.dv >= d || litCell(w, x, y));
                 if (ok) bits[k >> 3] |= (unsigned char)(1 << (k & 7));
             }
     }
@@ -161,6 +161,16 @@ static std::string humanRequest(World& w, int idx, const TurnState& ts, const st
     if (w.vx) o += vxPathTreeJson(w, me, std::clamp(2 * ts.speed, 30, 120));   // режим кубов: дерево путей по кубам (вдвое дальше остатка)
     else if (fpFull(me) == 1) o += pathTreeJson(w, me);   // пути под мышью
     o += ",\"vis\":\"" + visMask(w, me.team, &me) + "\",\"visW\":" + std::to_string(w.aw) + ",\"visH\":" + std::to_string(w.ah);   // туман войны на карте
+    o += ",\"heard\":[";
+    bool firstSound = true;
+    for (int i = 0; i < (int)w.f.size(); ++i) {
+        if (!audibleEnemy(w, me, i)) continue;
+        const HeardArea h = soundArea(w, me, w.f[i]);
+        o += std::string(firstSound ? "[" : ",[") + std::to_string(h.left) + "," + std::to_string(h.top) + "," +
+             std::to_string(h.right) + "," + std::to_string(h.bottom) + "]";
+        firstSound = false;
+    }
+    o += "]";
     o += ",\"enemies\":[";
     bool first = true;
     for (size_t e = 0; e < w.f.size(); e++) {
